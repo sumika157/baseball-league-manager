@@ -5,33 +5,62 @@
 アプリケーション層には検証済みの値だけを渡す。
 """
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import asdict
 from typing import Any, cast
 
 from django import forms
 from django.core.exceptions import ValidationError
 
-from ..application.dto import LeagueTeams, LineupSlot
-from ..domain.entities import FieldingError, PlateAppearance, RunnerAdvance
+from ..application.dto import (
+    LeagueSetupRow,
+    LeagueTeams,
+    LineupSlot,
+    ProfileInput,
+    StadiumSetupRow,
+    TeamSetupRow,
+)
+from ..domain.entities import (
+    LEAGUE_NAME_MAX_LENGTH,
+    STADIUM_CITY_MAX_LENGTH,
+    STADIUM_NAME_MAX_LENGTH,
+    TEAM_NAME_MAX_LENGTH,
+    FieldingError,
+    PlateAppearance,
+    RunnerAdvance,
+)
 from ..domain.exceptions import DomainError, InvalidJerseyNumber, InvalidPosition
 from ..domain.pennant.draft_order import DraftOrderRule
 from ..domain.pennant.postseason import PostseasonFormat
 from ..domain.pennant.ticket_price import TicketPrice
-from ..domain.pennant.world import MAX_NAME_LENGTH, MAX_SEED, MAX_SOURCE_LEAGUES, MAX_START_YEAR
+from ..domain.pennant.world import MAX_NAME_LENGTH, MAX_SEED, MAX_SOURCE_LEAGUES, MAX_START_YEAR, reserve_label
 from ..domain.value_objects import (
+    BACK_NAME_MAX_LENGTH,
+    DEFAULT_REGISTERED_PLAYER_LIMIT,
+    PROFILE_TEXT_MAX_LENGTH,
     AdvanceReason,
     Base,
     ContractStatus,
     ErrorKind,
     FieldingPosition,
+    ForeignBackground,
+    ForeignPlayerRules,
     GameTimes,
+    Handedness,
     JerseyNumber,
     PlateAppearanceResult,
     Position,
     Season,
+    StadiumProfile,
 )
+from ..domain.workspace import MAX_NAME_LENGTH as WORKSPACE_NAME_MAX_LENGTH
+from ..domain.workspace import InvitedRole, Visibility
 
 POSITION_CHOICES = [(position.value, position.value) for position in Position]
+# 投打の選択肢はドメインの Handedness が唯一の出典
+HANDEDNESS_CHOICES = [(label, label) for label in Handedness.labels()]
+# 前所属の選択肢はドメインの ForeignBackground が唯一の出典
+FOREIGN_BACKGROUND_CHOICES = [(item.label, item.label) for item in ForeignBackground]
 # 試合で就いた守備位置。未記録も許すので空の選択肢を先頭に置く
 FIELDING_POSITION_CHOICES = [("", "—")] + [(p.value, p.value) for p in FieldingPosition]
 # 1試合の回数。延長を含めても12回までを入力できるようにする
@@ -84,6 +113,62 @@ class PlayerRegistrationForm(PlayerUpdateForm):
 
     def clean_contract(self) -> str:
         return self.cleaned_data.get("contract") or ContractStatus.REGISTERED.value
+
+
+# 選手の編集画面のプロフィールの節の目印（隠し欄）。これが送られてきた要求でだけプロフィールを更新する。
+# 退団・主将などのボタンや、節を持たない古いフォームの送信で、プロフィールを空で上書きしないため
+PROFILE_SECTION_MARKER = "profile_section"
+
+
+class PlayerProfileForm(forms.Form):
+    """選手のプロフィール（15項目。ドラフトは年・順位・育成の3欄）。すべて任意。
+
+    欄の型と長さだけをここで見る。値の規則（身長・体重の上限、ドラフトの年と順位、年の無い順位・育成、
+    育成ドラフトと最初の在籍の経路）は domain が出典で、`RosterService.update_player` の中で検査される
+    （管理画面の選手の編集と同じ規則）。選択肢は、投打がドメインの `Handedness`、前所属が `ForeignBackground` が出典。
+    """
+
+    name_kana = forms.CharField(label="よみがな", max_length=PROFILE_TEXT_MAX_LENGTH, required=False)
+    back_name = forms.CharField(label="背ネーム", max_length=BACK_NAME_MAX_LENGTH, required=False)
+    birth_date = forms.DateField(
+        label="生年月日", required=False, widget=forms.DateInput(attrs={"type": "date"}, format="%Y-%m-%d")
+    )
+    throws = forms.ChoiceField(label="投", choices=[("", "—")] + HANDEDNESS_CHOICES, required=False)
+    bats = forms.ChoiceField(label="打", choices=[("", "—")] + HANDEDNESS_CHOICES, required=False)
+    height_cm = forms.IntegerField(label="身長(cm)", required=False)
+    weight_kg = forms.IntegerField(label="体重(kg)", required=False)
+    birthplace = forms.CharField(label="出身地", max_length=PROFILE_TEXT_MAX_LENGTH, required=False)
+    draft_year = forms.IntegerField(label="ドラフト年", required=False)
+    draft_round = forms.IntegerField(label="ドラフト順位", required=False)
+    is_development_draft = forms.BooleanField(label="育成ドラフト", required=False)
+    high_school = forms.CharField(label="出身高校", max_length=PROFILE_TEXT_MAX_LENGTH, required=False)
+    university = forms.CharField(label="出身大学", max_length=PROFILE_TEXT_MAX_LENGTH, required=False)
+    corporate_team = forms.CharField(label="出身社会人チーム", max_length=PROFILE_TEXT_MAX_LENGTH, required=False)
+    nationality = forms.CharField(label="国籍", max_length=PROFILE_TEXT_MAX_LENGTH, required=False)
+    is_foreign_player = forms.BooleanField(label="外国人選手（外国人枠の対象）", required=False)
+    foreign_background = forms.ChoiceField(
+        label="前所属", choices=[("", "—")] + FOREIGN_BACKGROUND_CHOICES, required=False
+    )
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        # 見た目は画面の他の欄（Bootstrap）に揃える。欄はテンプレートが {{ form.欄 }} で描く
+        for field in self.fields.values():
+            if isinstance(field, forms.BooleanField):
+                field.widget.attrs["class"] = "form-check-input"
+            elif isinstance(field, forms.ChoiceField):
+                field.widget.attrs["class"] = "form-select"
+            else:
+                field.widget.attrs["class"] = "form-control"
+
+    @classmethod
+    def initial_of(cls, profile: ProfileInput) -> "PlayerProfileForm":
+        """保存済みのプロフィールを初期値にした（未送信の）フォーム。"""
+        return cls(initial=asdict(profile))
+
+    def to_input(self) -> ProfileInput:
+        """検証済みの値を application に渡す形にする。`is_valid()` の後に呼ぶ。"""
+        return ProfileInput(**self.cleaned_data)
 
 
 class GameForm(forms.Form):
@@ -345,6 +430,114 @@ class DraftOrderRuleForm(forms.Form):
         return _draft_order_choices(self)
 
 
+class WorkspaceForm(forms.Form):
+    """ワークスペースの作成（`/`）と設定（名前と公開範囲）。
+
+    公開範囲の選択肢は domain の `Visibility` が出典。作成の既定は非公開（ビューが `initial` を渡さないとき）。
+    名前の空・長さはドメイン（`Workspace`）も検査し、ビューがそのエラーをこのフォームに写す。
+    """
+
+    name = forms.CharField(
+        label="名前",
+        max_length=WORKSPACE_NAME_MAX_LENGTH,
+        widget=forms.TextInput(attrs={"class": "form-control"}),
+    )
+    visibility = forms.ChoiceField(
+        label="公開範囲",
+        choices=Visibility.choices(),
+        initial=Visibility.PRIVATE.value,
+        help_text=(
+            "公開にすると、URL を知っている人なら誰でも（ログインしなくても）見られます。書けるのはメンバーだけです。"
+        ),
+        widget=forms.Select(attrs={"class": "form-select"}),
+    )
+
+    def clean_visibility(self) -> Visibility:
+        return Visibility(self.cleaned_data["visibility"])
+
+
+class WorkspaceCreateForm(WorkspaceForm):
+    """ワークスペースの作成（`/`）。設定の欄に、見本のリーグを入れるか（既定はオン。W5 #81）を足す。
+
+    見本の欄は作成のときだけ。設定の画面（`WorkspaceForm`）には出さない（後から見本を入れる導線は無い）。
+    チェックを外して送る（欄が送られない）と偽で、空のワークスペースを作る。
+    """
+
+    with_sample_league = forms.BooleanField(
+        label="見本のリーグを入れる",
+        required=False,
+        initial=True,
+        widget=forms.CheckboxInput(attrs={"class": "form-check-input"}),
+    )
+
+
+class WorkspaceDeleteForm(forms.Form):
+    """ワークスペースの削除の確かめ（W4 T5）。ワークスペースの名前を打ってもらい、今の名前と同じときだけ通す。
+
+    元に戻せない操作なので、ボタンを押し間違えただけでは消さない。前後の空白は除いて比べる（名前の保存と同じ）。
+    """
+
+    confirm_name = forms.CharField(
+        label="ワークスペースの名前",
+        max_length=WORKSPACE_NAME_MAX_LENGTH,
+        help_text="確かめのため、消すワークスペースの名前をそのまま入力してください。",
+        widget=forms.TextInput(attrs={"class": "form-control", "autocomplete": "off"}),
+    )
+
+    def __init__(self, *args: Any, workspace_name: str, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._workspace_name = workspace_name
+
+    def clean_confirm_name(self) -> str:
+        value = self.cleaned_data["confirm_name"]
+        if value != self._workspace_name:
+            raise ValidationError("名前が一致しません。消すワークスペースの名前をそのまま入力してください。")
+        return value
+
+
+class MemberRoleForm(forms.Form):
+    """招待の発行と、メンバーの役割の変更（全体を編集 ⇔ 担当チーム。担当チームの付け替えを含む）。W4 T4。
+
+    役割の選択肢は domain の `InvitedRole` が出典。担当チームの選択肢は、登録画面の参照クエリの行
+    （`SetupQuery.teams()`。このワークスペースの実データのチームだけ）から作る。**選択肢で絞るのは導線にすぎず**、
+    ほかのワークスペースのチームを止めるのはリポジトリの範囲の検査（`InvalidInvitation`・`InvalidWorkspace`）。
+    ここで選択肢の外の値を弾くのは、その手前のフォームのエラー。
+
+    「全体を編集」のときは担当チームの欄を読まない（チェックが残っていても空にする。同じフォームで役割を
+    切り替えるので、外し忘れをエラーにしない）。「担当チームを編集」でチームが無いのはドメインが拒み、
+    ビューがこのフォームのエラーにする。
+    """
+
+    role = forms.ChoiceField(
+        label="役割",
+        choices=InvitedRole.choices(),
+        initial=InvitedRole.EDIT_TEAMS.value,
+        widget=forms.Select(attrs={"class": "form-select"}),
+    )
+    teams = forms.TypedMultipleChoiceField(
+        label="担当チーム",
+        coerce=int,
+        required=False,
+        help_text="「担当チームを編集」のときに選びます（1つ以上）。",
+        widget=forms.CheckboxSelectMultiple,
+    )
+
+    def __init__(self, *args: Any, teams: Sequence[TeamSetupRow], **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        cast(forms.TypedMultipleChoiceField, self.fields["teams"]).choices = [
+            (team.team_id, f"{team.name}（{team.league_name}）") for team in teams
+        ]
+
+    def clean_role(self) -> InvitedRole:
+        return InvitedRole(self.cleaned_data["role"])
+
+    def clean(self) -> dict[str, Any]:
+        cleaned = super().clean() or {}
+        if cleaned.get("role") is InvitedRole.EDIT_ALL:
+            cleaned["teams"] = []
+        return cleaned
+
+
 class TicketPriceForm(forms.Form):
     """経営の画面の、いまの年度のチケットの値段（#208 E2）。「お任せ」か段階のどれか。
 
@@ -425,6 +618,14 @@ class PennantWorldForm(forms.Form):
             (group.league_name, [(str(team.id), team.name) for team in group.teams]) for group in groups
         ]
         self.fields["start_year"].initial = default_year
+        self._league_names = {str(group.league_id): group.league_name for group in groups}
+
+    def show_league_reserves(self, reserves: Mapping[int, int]) -> None:
+        """リーグの選択肢の横に、そのリーグから作る世界の見込みの試合数（`PennantWorldQuota.league_reserves`）を添える。"""
+        self._leagues_field.choices = [
+            (value, f"{name}（{reserve_label(reserves[int(value)])}）") if int(value) in reserves else (value, name)
+            for value, name in self._league_names.items()
+        ]
 
     def clean_postseason_format(self) -> PostseasonFormat:
         return PostseasonFormat[self.cleaned_data["postseason_format"]]
@@ -448,3 +649,195 @@ class PennantWorldForm(forms.Form):
         if team and leagues and self._league_of_team.get(team) not in leagues:
             self.add_error("managed_team", "受け持つ球団は、選んだリーグの球団から選んでください。")
         return cleaned
+
+
+# --- 登録画面（リーグ・球場。W3 #79） ---
+
+# 数値の欄の上限。DB の整数の列（PositiveIntegerField）に入る範囲で止め、桁あふれを 500 にしない
+MAX_STORED_INTEGER = 2_147_483_647
+
+
+def _count_field(label: str, *, help_text: str = "") -> forms.IntegerField:
+    """0以上の人数の欄。空欄は無制限（None）。"""
+    return forms.IntegerField(
+        label=label,
+        min_value=0,
+        max_value=MAX_STORED_INTEGER,
+        required=False,
+        help_text=help_text,
+        widget=forms.NumberInput(attrs={"class": "form-control"}),
+    )
+
+
+def _blank_choices(options: Sequence[str]) -> list[tuple[str, str]]:
+    """未設定（空）を先頭に置いた選択肢。選択肢そのものはドメインの値オブジェクトが出典。"""
+    return [("", "未設定")] + [(option, option) for option in options]
+
+
+class LeagueSetupForm(forms.Form):
+    """リーグの作成・編集。外国人枠と支配下選手の登録枠は空欄なら無制限。
+
+    表示順の欄は持たない（作成は末尾。並びは一覧のドラッグで決める。W3 T8）。初期値の出典は domain
+    （外国人枠は `ForeignPlayerRules.NPB`、支配下枠は `DEFAULT_REGISTERED_PLAYER_LIMIT`）。
+    名前の空・長さ・重複はドメインとリポジトリが検査し、ビューがこのフォームのエラーにする。
+    """
+
+    name = forms.CharField(
+        label="リーグ名",
+        max_length=LEAGUE_NAME_MAX_LENGTH,
+        widget=forms.TextInput(attrs={"class": "form-control"}),
+    )
+    foreign_active = _count_field("外国人選手の1軍登録の枠（計）", help_text="空欄なら無制限。")
+    foreign_pitchers = _count_field("うち投手", help_text="空欄なら無制限。")
+    foreign_batters = _count_field("うち野手", help_text="空欄なら無制限。")
+    registered_player_limit = _count_field("支配下選手の登録枠", help_text="空欄なら無制限。")
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        kwargs.setdefault(
+            "initial",
+            {
+                "foreign_active": ForeignPlayerRules.NPB.active,
+                "foreign_pitchers": ForeignPlayerRules.NPB.pitchers,
+                "foreign_batters": ForeignPlayerRules.NPB.batters,
+                "registered_player_limit": DEFAULT_REGISTERED_PLAYER_LIMIT,
+            },
+        )
+        super().__init__(*args, **kwargs)
+
+    def clean(self) -> dict[str, Any]:
+        cleaned = super().clean() or {}
+        if not any(name in self.errors for name in ("foreign_active", "foreign_pitchers", "foreign_batters")):
+            try:
+                cleaned["foreign_rules"] = ForeignPlayerRules(
+                    active=cleaned.get("foreign_active"),
+                    pitchers=cleaned.get("foreign_pitchers"),
+                    batters=cleaned.get("foreign_batters"),
+                )
+            except DomainError as error:
+                self.add_error("foreign_active", str(error))
+        return cleaned
+
+
+class StadiumSetupForm(forms.Form):
+    """球場の作成・編集。名前のほかは空欄でよい（未設定）。
+
+    グラウンド・屋根の選択肢は `StadiumProfile.SURFACES`・`ROOFS`、開場年の範囲は `Season` が出典。
+    属性の検査（収容人数・選択肢・年）は `StadiumProfile` が行い、ここはその例外を欄のエラーにするだけ。
+    """
+
+    name = forms.CharField(
+        label="球場名",
+        max_length=STADIUM_NAME_MAX_LENGTH,
+        widget=forms.TextInput(attrs={"class": "form-control"}),
+    )
+    city = forms.CharField(
+        label="所在地",
+        max_length=STADIUM_CITY_MAX_LENGTH,
+        required=False,
+        widget=forms.TextInput(attrs={"class": "form-control"}),
+    )
+    capacity = forms.IntegerField(
+        label="収容人数",
+        min_value=0,
+        max_value=MAX_STORED_INTEGER,
+        required=False,
+        help_text="ペナントの観客数の上限になります。空欄なら観客数を出しません。",
+        widget=forms.NumberInput(attrs={"class": "form-control"}),
+    )
+    surface = forms.ChoiceField(
+        label="グラウンド",
+        choices=_blank_choices(StadiumProfile.SURFACES),
+        required=False,
+        widget=forms.Select(attrs={"class": "form-select"}),
+    )
+    roof = forms.ChoiceField(
+        label="屋根",
+        choices=_blank_choices(StadiumProfile.ROOFS),
+        required=False,
+        widget=forms.Select(attrs={"class": "form-select"}),
+    )
+    opened_year = forms.IntegerField(
+        label="開場年",
+        min_value=Season.MIN_YEAR,
+        max_value=Season.MAX_YEAR,
+        required=False,
+        widget=forms.NumberInput(attrs={"class": "form-control"}),
+    )
+
+    def clean(self) -> dict[str, Any]:
+        cleaned = super().clean() or {}
+        if not any(name in self.errors for name in ("city", "capacity", "surface", "roof", "opened_year")):
+            try:
+                cleaned["profile"] = StadiumProfile(
+                    city=cleaned.get("city") or "",
+                    capacity=cleaned.get("capacity"),
+                    surface=cleaned.get("surface") or "",
+                    opened_year=cleaned.get("opened_year"),
+                    roof=cleaned.get("roof") or "",
+                )
+            except DomainError as error:
+                self.add_error(None, str(error))
+        return cleaned
+
+    @staticmethod
+    def initial_of(profile: StadiumProfile) -> dict[str, Any]:
+        """編集フォームの初期値（属性の部分）。"""
+        return {
+            "city": profile.city,
+            "capacity": profile.capacity,
+            "surface": profile.surface,
+            "roof": profile.roof,
+            "opened_year": profile.opened_year,
+        }
+
+
+class TeamSetupForm(forms.Form):
+    """チームの作成・編集（名前・所属リーグ・本拠地）。本拠地は空欄でよい（本拠地なし）。
+
+    所属リーグと本拠地の選択肢は、登録画面の参照クエリの行（`SetupQuery.leagues()`・`stadiums()`。範囲のリーグと
+    球場だけ）から作る。**選択肢で絞るのは導線にすぎず**、ほかのワークスペースの id を止めるのはリポジトリの範囲の
+    検査（`LeagueNotFound`・`StadiumNotFound`）。ここで選択肢の外の値を弾くのは、その手前のフォームのエラー。
+
+    - 表示順の欄は持たない（作成はリーグの末尾。リーグの中の並びは一覧のドラッグで決める。W3 T8）。
+    - 所属リーグを変えられないチーム（試合がある。`TeamSetupRow.league_change_blocker`）の編集は
+      `with_league=False` で欄を外す（POST に `league` があっても読まない）。
+    - 名前の空・長さ・重複、移す先の支配下選手の登録枠はドメインとリポジトリが検査し、ビューがこのフォームの
+      エラーにする。
+    """
+
+    name = forms.CharField(
+        label="チーム名",
+        max_length=TEAM_NAME_MAX_LENGTH,
+        widget=forms.TextInput(attrs={"class": "form-control"}),
+    )
+    league = forms.TypedChoiceField(
+        label="所属リーグ",
+        coerce=int,
+        widget=forms.Select(attrs={"class": "form-select"}),
+    )
+    home_stadium = forms.TypedChoiceField(
+        label="本拠地",
+        coerce=int,
+        required=False,
+        empty_value=None,
+        help_text="空欄なら本拠地なし。球場は「球場」のタブで作ります。",
+        widget=forms.Select(attrs={"class": "form-select"}),
+    )
+
+    def __init__(
+        self,
+        *args: Any,
+        leagues: Sequence[LeagueSetupRow],
+        stadiums: Sequence[StadiumSetupRow],
+        with_league: bool = True,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        cast(forms.TypedChoiceField, self.fields["league"]).choices = [
+            (league.league_id, league.name) for league in leagues
+        ]
+        cast(forms.TypedChoiceField, self.fields["home_stadium"]).choices = [("", "なし")] + [
+            (stadium.stadium_id, stadium.name) for stadium in stadiums
+        ]
+        if not with_league:
+            del self.fields["league"]

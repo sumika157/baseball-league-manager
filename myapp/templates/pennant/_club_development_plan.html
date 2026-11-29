@@ -16,7 +16,7 @@
     <span class="d-flex align-items-center gap-2">
       <span class="stat-muted" style="font-size: 0.8125rem;" data-testid="registered-count">支配下 {{ development_plan.registered_count }}人{% if development_plan.registered_limit is not None %}／上限 {{ development_plan.registered_limit }}人{% endif %}</span>
       {% if is_owner and development_plan.can_change and not development_plan.is_manual %}
-        <form method="post" action="{% url 'pennant_club' world.world_id %}" class="m-0">
+        <form method="post" action="{% workspace_url 'pennant_club' world.world_id %}" class="m-0">
           {% csrf_token %}
           <input type="hidden" name="section" value="development_plan">
           <input type="hidden" name="expected_year" value="{{ development_plan.year }}">
@@ -36,7 +36,7 @@
     {% endif %}
     {% if development_rows %}
       {% if is_owner and development_plan.can_change and development_plan.is_manual %}
-        <form method="post" action="{% url 'pennant_club' world.world_id %}">
+        <form method="post" action="{% workspace_url 'pennant_club' world.world_id %}">
           {% csrf_token %}
           <input type="hidden" name="section" value="development_plan">
           <input type="hidden" name="expected_year" value="{{ development_plan.year }}">
@@ -57,7 +57,7 @@
       {% if not development_rows %}
         <button type="submit" form="club-reset-development-plan" name="action" value="auto" class="btn btn-secondary mt-3">自動に戻す</button>
       {% endif %}
-      <form method="post" id="club-reset-development-plan" action="{% url 'pennant_club' world.world_id %}" class="d-none">
+      <form method="post" id="club-reset-development-plan" action="{% workspace_url 'pennant_club' world.world_id %}" class="d-none">
         {% csrf_token %}
         <input type="hidden" name="section" value="development_plan">
         <input type="hidden" name="expected_year" value="{{ development_plan.year }}">

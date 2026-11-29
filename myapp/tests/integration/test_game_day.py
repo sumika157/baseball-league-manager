@@ -11,17 +11,15 @@ from django.contrib.auth.models import User
 from django.urls import reverse
 
 from myapp.domain.entities import Game
-from myapp.domain.pennant.world import WorldScope
 from myapp.domain.value_objects import GameStage, GameTimes, Season
 from myapp.infrastructure import orm_models
 from myapp.infrastructure.queries import DjangoHomeStadiumQuery
 from myapp.infrastructure.repositories import DjangoGameRepository
 
-from ..helpers import play_game
+from ..helpers import play_game, real_scope, ws_url
 from .base import BaseCase
 from .world_case import WorldCase
 
-REAL = WorldScope.real()
 TIMES = GameTimes(start=time(18, 19), end=time(0, 5), ends_next_day=True, interruption_minutes=25)
 
 
@@ -42,7 +40,7 @@ class GameDayRepositoryTest(BaseCase):
         return Game(**values)
 
     def test_save_then_find_by_id_round_trips_the_values(self):
-        repository = DjangoGameRepository(REAL)
+        repository = DjangoGameRepository(real_scope())
         saved = repository.save(self._new_game())
 
         found = repository.find_by_id(saved.id)
@@ -51,7 +49,7 @@ class GameDayRepositoryTest(BaseCase):
         self.assertEqual(found.attendance, 42071)
 
     def test_an_unrecorded_game_has_no_times_and_no_attendance(self):
-        repository = DjangoGameRepository(REAL)
+        repository = DjangoGameRepository(real_scope())
         saved = repository.save(self._new_game(times=None, attendance=None))
 
         found = repository.find_by_id(saved.id)
@@ -60,7 +58,7 @@ class GameDayRepositoryTest(BaseCase):
         self.assertIsNone(found.attendance)
 
     def test_add_all_round_trips_the_values(self):
-        repository = DjangoGameRepository(REAL)
+        repository = DjangoGameRepository(real_scope())
         repository.add_all([self._new_game(), self._new_game(played_on=date(2026, 4, 2), times=None, attendance=None)])
 
         first, second = sorted(repository.find_all(), key=lambda game: game.played_on)
@@ -70,7 +68,7 @@ class GameDayRepositoryTest(BaseCase):
 
     def test_saving_an_aggregate_read_for_a_list_keeps_the_recorded_values(self):
         """一覧用に読んだ集約を保存しても、記録済みの値が消えない（`_to_domain` の写し忘れの再発防止）。"""
-        repository = DjangoGameRepository(REAL)
+        repository = DjangoGameRepository(real_scope())
         saved = repository.save(self._new_game())
 
         read = next(game for game in repository.find_all() if game.id == saved.id)
@@ -85,13 +83,13 @@ class HomeStadiumQueryTest(BaseCase):
     def test_returns_the_name_and_capacity_of_the_home_stadium(self):
         orm_models.Stadium.objects.filter(id=self.stadium.id).update(capacity=40000)
 
-        stadium = DjangoHomeStadiumQuery(REAL).home_stadium_of(self.team.id)
+        stadium = DjangoHomeStadiumQuery(real_scope()).home_stadium_of(self.team.id)
 
         assert stadium is not None
         self.assertEqual((stadium.name, stadium.capacity), ("テスト球場", 40000))
 
     def test_a_team_without_a_home_stadium_gives_none(self):
-        self.assertIsNone(DjangoHomeStadiumQuery(REAL).home_stadium_of(self.rival.id))
+        self.assertIsNone(DjangoHomeStadiumQuery(real_scope()).home_stadium_of(self.rival.id))
 
 
 class GameDetailHeaderTest(BaseCase):
@@ -100,7 +98,7 @@ class GameDetailHeaderTest(BaseCase):
         self.game = play_game(self.team, self.rival)
 
     def _detail(self):
-        return self.client.get(reverse("game_detail", args=[self.game.id]))
+        return self.client.get(ws_url("game_detail", self.game.id))
 
     def test_the_recorded_items_are_shown_under_the_title(self):
         orm_models.Game.objects.filter(id=self.game.id).update(
@@ -148,7 +146,7 @@ class WorldGameDetailTest(WorldCase):
             start_time=time(14, 0), end_time=time(17, 5), attendance=30000
         )
 
-        response = self.client.get(reverse("pennant_game_detail", args=[self.world_id, self.pennant_game_id]))
+        response = self.client.get(ws_url("pennant_game_detail", self.world_id, self.pennant_game_id))
 
         self.assertContains(response, "開始 14:00 ◇ 終了 17:05 ◇ 試合時間 3時間5分 ◇ 観客 30,000人")
 

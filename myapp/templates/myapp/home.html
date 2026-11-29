@@ -1,0 +1,101 @@
+{% extends 'myapp/base.html' %}
+{% load scoped %}
+
+{% block title %}Baseball Manager{% endblock %}
+
+{% block content %}
+{% comment %}
+ワークスペースの外のトップ（/）。ログインしていれば自分のワークスペースの一覧（名前順。持ち主・編集者・チーム担当として
+入っているもの）、していなければ紹介と見本のワークスペースへのリンク・新規登録とログイン。
+ログインしていれば一覧の下に作成フォーム（名前・公開範囲。既定は非公開。送り先は /workspaces/new/）。持てる数の上限に
+達していれば（create_form が None）フォームの代わりに limit_message の案内だけを出す（両立しない操作を並べない）。
+公開範囲と役割の表示名・選択肢は Visibility・WorkspaceRole が出典。
+{% endcomment %}
+{% if user.is_authenticated %}
+  <div class="page-head">
+    <h1 class="page-title">ワークスペース</h1>
+    <p class="page-subtitle">あなたが持ち主・編集者・チーム担当として入っているワークスペースです。</p>
+  </div>
+
+  {% if workspaces %}
+    <div class="table-responsive">
+      <table class="table table-hover">
+        <thead>
+          <tr>
+            <th>名前</th>
+            <th>公開範囲</th>
+            <th>あなたの役割</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for row in workspaces %}
+            <tr>
+              <td><a href="{% workspace_entry_url row.key %}" class="player-name">{{ row.name }}</a></td>
+              <td><span class="badge bg-secondary">{{ row.visibility.label }}</span></td>
+              <td>{{ row.role.label }}</td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  {% else %}
+    <div class="alert alert-secondary">
+      まだどのワークスペースにも入っていません。下のフォームから自分のワークスペースを作れます。
+      公開されているワークスペースは、その URL を開けば誰でも見られます。
+    </div>
+  {% endif %}
+
+  <h2 class="h6 mb-2 mt-4">ワークスペースを作る</h2>
+  {% if create_form %}
+    <form method="post" action="{% url 'workspace_create' %}" class="card mb-4">
+      {% csrf_token %}
+      <div class="card-body">
+        {% for error in create_form.non_field_errors %}<div class="alert alert-danger">{{ error }}</div>{% endfor %}
+        <div class="row">
+          <div class="col-md-8">{% include 'myapp/setup/_field.html' with field=create_form.name %}</div>
+          <div class="col-md-4">{% include 'myapp/setup/_field.html' with field=create_form.visibility %}</div>
+        </div>
+        {% with field=create_form.with_sample_league %}
+          <div class="form-check mb-1">
+            {{ field }}
+            <label class="form-check-label" for="{{ field.id_for_label }}">{{ field.label }}</label>
+          </div>
+          {% for error in field.errors %}<div class="text-danger" style="font-size: 0.8125rem;">{{ error }}</div>{% endfor %}
+        {% endwith %}
+        <p class="stat-muted mb-3" style="font-size: 0.8125rem;">
+          見本のリーグを入れると、1リーグ・{{ sample_league.teams }}チーム（各{{ sample_league.players_per_team }}人）と、
+          開幕から約2週間ぶんの試合（{{ sample_league.games }}試合）が入り、作ってすぐに順位表・成績・試合の結果を見られます。
+          見本の選手や試合も、自分で登録したものと同じように編集・削除できます。
+          要らなければチェックを外して作ってください（空のワークスペースになり、作った後の画面からリーグ・チーム・球場を登録できます）。
+        </p>
+        <button type="submit" class="btn btn-primary">作る</button>
+      </div>
+    </form>
+  {% else %}
+    <div class="alert alert-secondary">{{ limit_message }}持っているワークスペースが上限に達しているので、新しくは作れません。</div>
+  {% endif %}
+{% else %}
+  <div class="page-head">
+    <h1 class="page-title">Baseball Manager</h1>
+    <p class="page-subtitle">
+      野球リーグの試合をスコアブックで記録し、順位・成績・タイトルを自動で集計します。
+      実データを元にした別の世界で、GM としてシーズンを進めるペナントモードもあります。
+    </p>
+  </div>
+
+  {% if sample %}
+    <div class="card mb-3">
+      <div class="card-body">
+        <h2 class="h6 mb-2">見本のワークスペース</h2>
+        <p class="stat-muted mb-3">ログインしなくても、記録済みのリーグの順位表や成績を見られます。</p>
+        <a href="{% workspace_entry_url sample.key %}" class="btn btn-primary">「{{ sample.name }}」を見る</a>
+      </div>
+    </div>
+  {% endif %}
+
+  <div class="d-flex gap-2">
+    <a href="{% url 'signup' %}" class="btn btn-outline-primary">新規登録</a>
+    <a href="{% url 'login' %}" class="btn btn-outline-secondary">ログイン</a>
+  </div>
+{% endif %}
+{% endblock %}

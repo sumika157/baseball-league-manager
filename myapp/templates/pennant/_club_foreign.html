@@ -16,7 +16,7 @@
       {% if foreign.is_manual %}<span class="badge bg-primary ms-2">手動（{{ foreign.chosen_count }}人）</span>{% else %}<span class="badge bg-secondary ms-2">お任せ</span>{% endif %}
     </span>
     {% if is_owner and foreign.can_change and not foreign.is_manual %}
-      <form method="post" action="{% url 'pennant_club' world.world_id %}" class="m-0">
+      <form method="post" action="{% workspace_url 'pennant_club' world.world_id %}" class="m-0">
         {% csrf_token %}
         <input type="hidden" name="section" value="foreign">
         <input type="hidden" name="expected_year" value="{{ foreign.year }}">
@@ -67,7 +67,7 @@
 
     <h2 class="h6 mb-2 mt-4">今オフの候補</h2>
     {% if is_owner and foreign.can_change and foreign.is_manual %}
-      <form method="post" action="{% url 'pennant_club' world.world_id %}">
+      <form method="post" action="{% workspace_url 'pennant_club' world.world_id %}">
         {% csrf_token %}
         <input type="hidden" name="section" value="foreign">
         <input type="hidden" name="expected_year" value="{{ foreign.year }}">
@@ -78,7 +78,7 @@
           <button type="submit" form="club-reset-foreign" name="action" value="auto" class="btn btn-secondary">お任せに戻す</button>
         </div>
       </form>
-      <form method="post" id="club-reset-foreign" action="{% url 'pennant_club' world.world_id %}" class="d-none">
+      <form method="post" id="club-reset-foreign" action="{% workspace_url 'pennant_club' world.world_id %}" class="d-none">
         {% csrf_token %}
         <input type="hidden" name="section" value="foreign">
         <input type="hidden" name="expected_year" value="{{ foreign.year }}">

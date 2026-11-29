@@ -11,7 +11,6 @@ presentation/forms.py のフォームを行単位で使い、業務ルール（�
 import json
 
 from django.http import JsonResponse
-from django.urls import reverse
 from django.views.decorators.http import require_POST
 
 from ..domain.exceptions import DomainError, GameNotFound
@@ -22,7 +21,7 @@ from .forms import (
     RunnerAdvanceForm,
     ScorebookGameForm,
 )
-from .views import _first_error, build_permission_query, build_recording_service
+from .views import _can_edit_teams, _first_error, _real_scope, _url, build_recording_service
 
 _MISSING = object()
 
@@ -107,9 +106,10 @@ def game_scorebook(request, game_id):
 
     得点・イニングスコア・登板順・勝敗は受け取らない。すべて打席から導く
     （受け取ると「記録と食い違う得点」を保存できてしまう）。
+
+    ワークスペースの解決・閲覧の可否・ログインは `workspace_view(json=True)` が済ませてから呼ぶ（未ログインは 403、
+    無い・見えないワークスペースは 404 の JSON）。ここではチームの編集権を判定する。
     """
-    if not request.user.is_authenticated:
-        return JsonResponse({"ok": False, "error": "ログインが必要です。再度ログインしてください。"}, status=403)
 
     try:
         body = json.loads(request.body)
@@ -118,13 +118,14 @@ def game_scorebook(request, game_id):
     if not isinstance(body, dict):
         return JsonResponse({"ok": False, "error": "リクエストの形式が不正です。"}, status=400)
 
-    service = build_recording_service()
+    scope = _real_scope(request)
+    service = build_recording_service(scope)
     try:
         team_ids = service.get_game_team_ids(game_id)
     except GameNotFound:
         return JsonResponse({"ok": False, "error": "試合が見つかりません。"}, status=404)
 
-    if not build_permission_query().can_manage_any(request.user, (team_ids.home_team_id, team_ids.away_team_id)):
+    if not _can_edit_teams(request, (team_ids.home_team_id, team_ids.away_team_id)):
         return JsonResponse({"ok": False, "error": "このチームを編集する権限がありません。"}, status=403)
 
     lineup_data = _as_row_list(body, "lineup")
@@ -145,6 +146,13 @@ def game_scorebook(request, game_id):
     for form in (game_form, *lineup_forms):
         if not form.is_valid():
             return JsonResponse({"ok": False, "error": _first_error(form)}, status=400)
+
+    if not _can_edit_teams(request, (game_form.cleaned_data["home_team"], game_form.cleaned_data["away_team"])):
+        # 対戦カードを書き換える保存は、書き換えた後の2チームでも判定する（担当していない2チームの試合に替えさせない。
+        # 試合の登録と同じ規則）
+        return JsonResponse(
+            {"ok": False, "error": "どちらのチームも担当していないため、この試合は保存できません。"}, status=403
+        )
 
     plate_appearances, error = _collect_plate_appearances(plate_appearance_data)
     if error is not None:
@@ -168,7 +176,7 @@ def game_scorebook(request, game_id):
     return JsonResponse(
         {
             "ok": True,
-            "redirect_url": reverse("game_detail", args=[game_id]),
+            "redirect_url": _url(request, "game_detail", game_id),
             # 保存は済んでいる。見直してほしい内容（例: 観客数が収容人数を超えている）。無ければ空の配列
             "warnings": list(saved.warnings),
         }

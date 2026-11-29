@@ -9,16 +9,15 @@ from datetime import date
 from unittest import mock
 
 from django.contrib.auth.models import User
-from django.urls import reverse
 
 from myapp.domain.pennant.ratings import PlayerRatings
-from myapp.domain.pennant.world import WorldScope
 from myapp.domain.simulation.ratings import PitcherRatings
 from myapp.domain.value_objects import AcquisitionRoute, ContractStatus, DepartureRoute, Position
 from myapp.infrastructure import orm_models
 from myapp.infrastructure.queries import DjangoSimulationContextQuery
 from myapp.infrastructure.repositories import DjangoRatingsRepository
 
+from ..helpers import make_editor, world_scope, ws_url
 from .test_pennant_advance import YEAR
 from .test_pennant_offseason import DECIDE_RETIREMENTS, ClosedSeasonCase
 
@@ -63,7 +62,7 @@ class DevelopmentCloseCase(ClosedSeasonCase):
             signed_as=ContractStatus.DEVELOPMENTAL.value,
             acquired_via=AcquisitionRoute.DEVELOPMENTAL_DRAFT.value,
         )
-        DjangoRatingsRepository(WorldScope.pennant(cls.world_a)).add_all(
+        DjangoRatingsRepository(world_scope(cls.world_a)).add_all(
             [PlayerRatings(player.id, YEAR, PitcherRatings(value, value, value, 50))]
         )
         return player.id
@@ -89,7 +88,7 @@ class DevelopmentCloseTest(DevelopmentCloseCase):
         # 翌年の試合の候補に入る（育成は入らない）
         candidates = {
             player.player_id
-            for team in DjangoSimulationContextQuery(WorldScope.pennant(self.world_a)).teams()
+            for team in DjangoSimulationContextQuery(world_scope(self.world_a)).teams()
             for player in team.players
         }
         self.assertIn(self.strong, candidates)
@@ -113,19 +112,20 @@ class DevelopmentCloseTest(DevelopmentCloseCase):
     def test_the_offseason_page_lists_the_promotion_and_badges_the_expired_prospect(self):
         self.close_without_retirements()
 
-        content = self.client.get(reverse("pennant_offseason", args=[self.world_a, YEAR])).content.decode()
+        content = self.client.get(ws_url("pennant_offseason", self.world_a, YEAR)).content.decode()
         self.assertIn("支配下登録（昇格）", content)
         self.assertIn('data-testid="promoted-row"', content)
         self.assertIn("育成強", content)
         self.assertIn('data-testid="development-badge"', content)
 
     def test_the_close_message_reports_promotions_and_expirations(self):
-        owner = User.objects.create_user("development-owner")
+        # 締められるのは世界の作成者で、今も全体の編集権を持つ人（W4 T5）
+        owner = make_editor(User.objects.create_user("development-owner"))
         orm_models.PennantWorld.objects.filter(id=self.world_a).update(owner_id=owner.id)
         self.client.force_login(owner)
         with mock.patch(DECIDE_RETIREMENTS, return_value=()):
             response = self.client.post(
-                reverse("pennant_close_season", args=[self.world_a]), {"expected_year": YEAR}, follow=True
+                ws_url("pennant_close_season", self.world_a), {"expected_year": YEAR}, follow=True
             )
         self.assertContains(response, "支配下登録（昇格）")
         self.assertContains(response, "育成の自由契約 1人")

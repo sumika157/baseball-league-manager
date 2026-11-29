@@ -7,7 +7,7 @@
 <nav aria-label="breadcrumb">
   <ol class="breadcrumb">
     {% include 'pennant/_crumbs.html' %}
-    <li class="breadcrumb-item"><a href="{% url 'pennant_postseason_by_year' world.world_id stats.year %}">ポストシーズン</a></li>
+    <li class="breadcrumb-item"><a href="{% workspace_url 'pennant_postseason_by_year' world.world_id stats.year %}">ポストシーズン</a></li>
     <li class="breadcrumb-item active" aria-current="page">個人成績</li>
   </ol>
 </nav>{% include 'pennant/_world_bar.html' %}

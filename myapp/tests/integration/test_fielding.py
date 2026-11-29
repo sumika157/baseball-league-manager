@@ -13,12 +13,10 @@ from django.core.management import call_command
 from django.db import connection
 from django.db.migrations.executor import MigrationExecutor
 from django.test.utils import CaptureQueriesContext
-from django.urls import reverse
 
 from myapp.application.dto import LineupSlot
 from myapp.domain.entities import FieldingError, PlateAppearance, RunnerAdvance
 from myapp.domain.exceptions import InvalidGame, InvalidPlateAppearance
-from myapp.domain.pennant.world import WorldScope
 from myapp.domain.value_objects import (
     AdvanceReason,
     Base,
@@ -30,7 +28,15 @@ from myapp.domain.value_objects import (
 from myapp.infrastructure import orm_models
 from myapp.infrastructure.repositories import DjangoGameRepository
 
-from ..helpers import TEST_YEAR, build_recording_service, login_as_manager, play_game
+from ..helpers import (
+    DEFAULT_WORKSPACE_KEY,
+    TEST_YEAR,
+    build_recording_service,
+    login_as_manager,
+    play_game,
+    real_scope,
+    ws_url,
+)
 from .base import BaseCase
 
 P = PlateAppearanceResult
@@ -64,7 +70,7 @@ class FieldingTestBase(BaseCase):
         self.away_pitcher = self._player(self.rival, "ビジター先発", 12, "投手")
         self.home = [self._player(self.team, f"ホーム{i}", 30 + i, "内野手") for i in range(1, 10)]
         self.away = [self._player(self.rival, f"ビジター{i}", 50 + i, "内野手") for i in range(1, 10)]
-        self.recording = build_recording_service()
+        self.recording = build_recording_service(real_scope())
         self.game = play_game(self.team, self.rival, home_score=0, away_score=0)
 
     def _player(self, team, name, number, position) -> int:
@@ -198,7 +204,7 @@ class FieldingPersistenceTest(FieldingTestBase):
 
     def test_the_aggregate_round_trips(self):
         self.record()
-        game = DjangoGameRepository(WorldScope.real()).find_by_id(self.game.id)
+        game = DjangoGameRepository(real_scope()).find_by_id(self.game.id)
 
         by_player = {entry.player_id: entry.line for entry in game.fielding}
         self.assertEqual(by_player[self.home[0]], FieldingLine(assists=2, double_plays_turned=1))
@@ -207,7 +213,7 @@ class FieldingPersistenceTest(FieldingTestBase):
 
     def test_saving_again_does_not_duplicate_rows(self):
         self.record()
-        repo = DjangoGameRepository(WorldScope.real())
+        repo = DjangoGameRepository(real_scope())
         repo.save(repo.find_by_id(self.game.id))
         repo.save(repo.find_by_id(self.game.id))
 
@@ -217,7 +223,7 @@ class FieldingPersistenceTest(FieldingTestBase):
         """一覧のために省いて読んだ集約を保存しても、守備成績が消えない（打席と同じ罠）。"""
         self.record()
         before = _snapshot(self.rows())
-        repo = DjangoGameRepository(WorldScope.real())
+        repo = DjangoGameRepository(real_scope())
         game = next(g for g in repo.find_all() if g.id == self.game.id)
         self.assertEqual(game.fielding, [])
         self.assertFalse(game.plate_appearances_loaded)
@@ -242,7 +248,7 @@ class FieldingPersistenceTest(FieldingTestBase):
     def test_reads_of_many_games_do_not_load_fielding(self):
         """まとめて読む経路に守備成績を付けない（選手ページ・一覧の読み込みを広げない）。"""
         self.record()
-        repo = DjangoGameRepository(WorldScope.real())
+        repo = DjangoGameRepository(real_scope())
         with CaptureQueriesContext(connection) as queries:
             repo.find_by_team(self.team.id)
             repo.find_all()
@@ -259,7 +265,7 @@ class FieldingConsistencyTest(FieldingTestBase):
     def test_a_rewritten_fielding_line_is_rejected_and_nothing_is_saved(self):
         self.record()
         before = _snapshot(self.rows())
-        repo = DjangoGameRepository(WorldScope.real())
+        repo = DjangoGameRepository(real_scope())
         game = repo.find_by_id(self.game.id)
         game.record_fielding(self.home[0], FieldingLine(putouts=99), team_id=game.home_team_id)
 
@@ -271,7 +277,7 @@ class FieldingConsistencyTest(FieldingTestBase):
     def test_changing_the_plate_appearances_without_the_fielding_is_rejected(self):
         """打席だけを書き換えた集約は、古い守備成績のまま保存できない。"""
         self.record()
-        repo = DjangoGameRepository(WorldScope.real())
+        repo = DjangoGameRepository(real_scope())
         game = repo.find_by_id(self.game.id)
         game.plate_appearances[1].fielded_by = (FP.CATCHER, FP.FIRST_BASE)
 
@@ -284,7 +290,7 @@ class FieldingRebuildTest(FieldingTestBase):
 
     def _run(self):
         out, err = StringIO(), StringIO()
-        call_command("rebuild_fielding_lines", stdout=out, stderr=err)
+        call_command("rebuild_fielding_lines", workspace=DEFAULT_WORKSPACE_KEY, stdout=out, stderr=err)
         return out.getvalue(), err.getvalue()
 
     def test_rows_are_created_from_the_plate_appearances(self):
@@ -551,7 +557,7 @@ class SubstitutionTest(FieldingTestBase):
     def test_the_edit_payload_returns_the_input_only_for_rows_that_need_it(self):
         self._record(self._slots(entered_batter=2))
         login_as_manager(self.client, self.team)
-        payload = self.client.get(reverse("game_edit", args=[self.game.id])).context["payload"]
+        payload = self.client.get(ws_url("game_edit", self.game.id)).context["payload"]
         rows = {slot["player_id"]: slot for team in payload["teams"] for slot in team["lineup"]}
 
         defender = rows[self.defender]
@@ -570,7 +576,7 @@ class PlayerPageFieldingTest(FieldingTestBase):
         self.record(second.id, year=2027)
 
     def _url(self, player_id):
-        return reverse("player_detail", args=[self.team.id, player_id])
+        return ws_url("player_detail", self.team.id, player_id)
 
     def _fielding_table(self, player_id) -> tuple[int, list[int], str]:
         html = self.client.get(self._url(player_id)).content.decode()
@@ -652,13 +658,13 @@ class GameDetailFieldingTest(FieldingTestBase):
         self.assertEqual(names[-1], "ホーム先発")
 
     def test_the_page_renders_a_fielding_card_for_both_teams(self):
-        body = self.client.get(reverse("game_detail", args=[self.game.id])).content.decode()
+        body = self.client.get(ws_url("game_detail", self.game.id)).content.decode()
 
         self.assertIn(f"{self.team.name} 守備", body)
         self.assertIn(f"{self.rival.name} 守備", body)
 
     def test_fielding_table_keeps_header_and_rows_aligned(self):
-        body = self.client.get(reverse("game_detail", args=[self.game.id])).content.decode()
+        body = self.client.get(ws_url("game_detail", self.game.id)).content.decode()
 
         tables = [t for t in re.findall(r"<table.*?</table>", body, flags=re.DOTALL) if "<th>選手名</th>" in t]
         fielding = [t for t in tables if "刺殺" in t]
@@ -672,6 +678,6 @@ class GameDetailFieldingTest(FieldingTestBase):
     def test_a_game_without_plate_appearances_has_no_card(self):
         plain = play_game(self.team, self.rival, home_score=1, away_score=0)
 
-        body = self.client.get(reverse("game_detail", args=[plain.id])).content.decode()
+        body = self.client.get(ws_url("game_detail", plain.id)).content.decode()
 
         self.assertNotIn("守備</div>", body)

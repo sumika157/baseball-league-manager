@@ -9,14 +9,13 @@ from unittest import mock
 
 from django.db import connection
 from django.test.utils import CaptureQueriesContext
-from django.urls import reverse
 
 from myapp.domain.value_objects import BattingLine
 from myapp.infrastructure import orm_models
 from myapp.infrastructure.repositories import DjangoGameRepository, DjangoTeamRepository
-from myapp.presentation.views import build_world_league_view_service, build_world_team_view_service
+from myapp.presentation.views import build_league_view_service, build_team_view_service
 
-from ..helpers import play_game
+from ..helpers import make_league, play_game, world_scope, ws_url
 from .world_case import YEAR, WorldCase
 
 NEXT_YEAR = YEAR + 1
@@ -34,8 +33,9 @@ class SeasonStatsCase(WorldCase):
         # 選手は全員、最初のシーズンから在籍している
         orm_models.PlayerStint.objects.filter(team__league__world_id=self.world_id).update(from_year=YEAR)
         self.veteran, self.regular = self.pennant_home_batters[8], self.pennant_home_batters[7]
-        self.league_view = build_world_league_view_service(self.world_id)
-        self.team_view = build_world_team_view_service(self.world_id)
+        scope = world_scope(self.world_id)
+        self.league_view = build_league_view_service(scope)
+        self.team_view = build_team_view_service(scope)
         self._play(
             YEAR,
             5,
@@ -94,7 +94,7 @@ class RetiredPlayersKeepTheirTitlesTest(SeasonStatsCase):
 
     def test_the_title_screen_lists_the_retired_player_of_that_year(self):
         self.retire(self.veteran, YEAR)
-        url = reverse("pennant_league_titles_by_year", args=[self.world_id, self.pennant_league.id, YEAR])
+        url = ws_url("pennant_league_titles_by_year", self.world_id, self.pennant_league.id, YEAR)
 
         self.assertContains(self.client.get(url), self._name_of(self.veteran))
 
@@ -102,9 +102,7 @@ class RetiredPlayersKeepTheirTitlesTest(SeasonStatsCase):
         """オフの結果から引退した選手へリンクする前提。退団しても選手ページは開ける。"""
         self.retire(self.veteran, YEAR)
 
-        response = self.client.get(
-            reverse("pennant_player_detail", args=[self.world_id, self.pennant_team.id, self.veteran])
-        )
+        response = self.client.get(ws_url("pennant_player_detail", self.world_id, self.pennant_team.id, self.veteran))
 
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, self._name_of(self.veteran))
@@ -121,7 +119,7 @@ class InterleagueGamesCountTest(SeasonStatsCase):
 
     def setUp(self):
         super().setUp()
-        other_league = orm_models.League.objects.create(name="目印の別リーグ", world_id=self.world_id)
+        other_league = make_league(name="目印の別リーグ", world_id=self.world_id)
         self.outsider = orm_models.Team.objects.create(league=other_league, name="目印の交流戦相手")
         self._play(NEXT_YEAR, 6, {self.veteran: BattingLine(at_bats=4, home_runs=3)}, away=self.outsider, day=2)
 
@@ -147,7 +145,7 @@ class PeriodToggleTest(SeasonStatsCase):
     """成績一覧は、ペナントの世界では今季が既定で、通算に切り替えられる。"""
 
     def _stats(self, period=None):
-        url = reverse("pennant_league_stats", args=[self.world_id, self.pennant_league.id])
+        url = ws_url("pennant_league_stats", self.world_id, self.pennant_league.id)
         response = self.client.get(url + (f"?period={period}" if period else ""))
         self.assertEqual(response.status_code, 200)
         return response, {row.player.id: row.player for row in response.context["players"]}
@@ -169,7 +167,7 @@ class PeriodToggleTest(SeasonStatsCase):
         self.assertIn("period=career", content)
 
     def test_the_team_page_follows_the_same_period(self):
-        url = reverse("pennant_player_list", args=[self.world_id, self.pennant_team.id])
+        url = ws_url("pennant_player_list", self.world_id, self.pennant_team.id)
 
         season = self.client.get(url)
         career = self.client.get(url + "?period=career")
@@ -184,7 +182,7 @@ class PeriodToggleTest(SeasonStatsCase):
         self.assertIsNone(career.context["stats_year"])
 
     def test_the_ratings_table_shows_the_batting_of_the_same_period(self):
-        url = reverse("pennant_player_list", args=[self.world_id, self.pennant_team.id]) + "?view=ratings"
+        url = ws_url("pennant_player_list", self.world_id, self.pennant_team.id) + "?view=ratings"
 
         season = self.client.get(url)
         career = self.client.get(url + "&period=career")
@@ -211,7 +209,7 @@ class HomeReadsThisSeasonTest(SeasonStatsCase):
         orm_models.PennantWorld.objects.filter(id=self.world_id).update(managed_team_id=self.pennant_team.id)
 
     def _home(self):
-        response = self.client.get(reverse("pennant_world", args=[self.world_id]))
+        response = self.client.get(ws_url("pennant_world", self.world_id))
         self.assertEqual(response.status_code, 200)
         return response.context["home"]
 
@@ -254,7 +252,9 @@ class OnlyThatYearIsReadTest(SeasonStatsCase):
         titles_before = count(lambda: self.league_view.get_league_titles(self.pennant_league.id, NEXT_YEAR))
         standings_before = count(lambda: self.league_view.get_standings(NEXT_YEAR))
         roster_before = count(
-            lambda: build_world_team_view_service(self.world_id).list_batters(self.pennant_team.id, year=NEXT_YEAR)
+            lambda: build_team_view_service(world_scope(self.world_id)).list_batters(
+                self.pennant_team.id, year=NEXT_YEAR
+            )
         )
         for index in range(3):
             self._play(NEXT_YEAR + 1 + index, 5, {self.veteran: BattingLine(at_bats=3)})
@@ -265,7 +265,9 @@ class OnlyThatYearIsReadTest(SeasonStatsCase):
         self.assertEqual(count(lambda: self.league_view.get_standings(NEXT_YEAR)), standings_before)
         self.assertEqual(
             count(
-                lambda: build_world_team_view_service(self.world_id).list_batters(self.pennant_team.id, year=NEXT_YEAR)
+                lambda: build_team_view_service(world_scope(self.world_id)).list_batters(
+                    self.pennant_team.id, year=NEXT_YEAR
+                )
             ),
             roster_before,
         )

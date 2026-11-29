@@ -8,7 +8,6 @@
 from datetime import date
 
 from django.contrib.auth.models import User
-from django.urls import reverse
 
 from myapp.domain.exceptions import InvalidWorld
 from myapp.domain.pennant.world import MAX_START_YEAR
@@ -16,12 +15,13 @@ from myapp.domain.value_objects import Season
 from myapp.infrastructure import orm_models
 from myapp.presentation.views import build_pennant_world_service
 
+from ..helpers import make_editor, make_pennant_world, real_scope, ws_url
 from .world_case import YEAR, WorldCase
 
 
 class StartYearRangeTest(WorldCase):
     def create(self, start_year: int):
-        return build_pennant_world_service().create_world(
+        return build_pennant_world_service(real_scope()).create_world(
             name="範囲の世界", owner_id=None, source_league_ids=[self.league.id], start_year=start_year, seed=3
         )
 
@@ -44,15 +44,15 @@ class StartYearRangeTest(WorldCase):
 
     def test_the_list_opens_even_with_a_saved_world_after_the_latest_year(self):
         """上限は作るときだけ検査する。上限を超えた行があっても、世界の一覧は誰にでも開ける。"""
-        orm_models.PennantWorld.objects.create(name="遅い世界", seed=1, start_year=Season.MAX_YEAR)
+        make_pennant_world(name="遅い世界", seed=1, start_year=Season.MAX_YEAR)
 
-        response = self.client.get(reverse("pennant_index"))
+        response = self.client.get(ws_url("pennant_index"))
 
         self.assertEqual(response.status_code, 200)
         self.assertIn("遅い世界", response.content.decode())
 
     def test_an_early_year_posted_through_the_form_shows_the_earliest_year(self):
-        self.client.force_login(User.objects.create_user("owner", password="x"))
+        self.client.force_login(make_editor(User.objects.create_user("owner", password="x")))
         orm_models.Player.objects.filter(stints__team=self.team).update(birth_date=date(2000, 6, 1))
         before = orm_models.PennantWorld.objects.count()
         data = {
@@ -64,7 +64,7 @@ class StartYearRangeTest(WorldCase):
             "seed": "1",
         }
 
-        response = self.client.post(reverse("pennant_index"), data)
+        response = self.client.post(ws_url("pennant_index"), data)
 
         self.assertEqual(response.status_code, 200)
         self.assertIn("2001年以降にしてください", response.content.decode())
@@ -76,22 +76,22 @@ class StartYearRangeTest(WorldCase):
         assert stint is not None
 
         for url in (
-            reverse("player_list", args=[self.team.id]),
-            reverse("player_detail", args=[self.team.id, stint.player_id]),
+            ws_url("player_list", self.team.id),
+            ws_url("player_detail", self.team.id, stint.player_id),
         ):
             with self.subTest(url=url):
                 self.assertEqual(self.client.get(url).status_code, 200, url)
 
     def test_the_form_takes_its_range_from_the_domain(self):
-        self.client.force_login(User.objects.create_user("owner", password="x"))
+        self.client.force_login(make_editor(User.objects.create_user("owner", password="x")))
 
-        content = self.client.get(reverse("pennant_index")).content.decode()
+        content = self.client.get(ws_url("pennant_index")).content.decode()
 
         self.assertIn(f'min="{Season.MIN_YEAR}"', content)
         self.assertIn(f'max="{MAX_START_YEAR}"', content)
 
     def test_a_year_out_of_range_posted_through_the_form_creates_nothing(self):
-        self.client.force_login(User.objects.create_user("owner", password="x"))
+        self.client.force_login(make_editor(User.objects.create_user("owner", password="x")))
         before = orm_models.PennantWorld.objects.count()
         data = {
             "name": "範囲外",
@@ -103,7 +103,7 @@ class StartYearRangeTest(WorldCase):
 
         for year in (Season.MIN_YEAR - 1, MAX_START_YEAR + 1):
             with self.subTest(year=year):
-                response = self.client.post(reverse("pennant_index"), {**data, "start_year": str(year)})
+                response = self.client.post(ws_url("pennant_index"), {**data, "start_year": str(year)})
 
                 self.assertEqual(response.status_code, 200)
                 self.assertIn(
@@ -117,8 +117,8 @@ class StartYearRangeTest(WorldCase):
         assert created.world.id is not None
 
         for url in (
-            reverse("pennant_world", args=[created.world.id]),
-            reverse("pennant_club", args=[created.world.id]),
+            ws_url("pennant_world", created.world.id),
+            ws_url("pennant_club", created.world.id),
         ):
             with self.subTest(url=url):
                 self.assertEqual(self.client.get(url).status_code, 200, url)
@@ -136,7 +136,7 @@ class UncountableAgeTest(WorldCase):
 
     def test_screens_do_not_fail_in_a_world_that_has_not_played_a_game(self):
         """試合の無い世界の「今日」は開幕日。生年月日より前の年に開幕した世界を再現する。"""
-        created = build_pennant_world_service().create_world(
+        created = build_pennant_world_service(real_scope()).create_world(
             name="空", owner_id=None, source_league_ids=[self.league.id], start_year=YEAR, seed=4
         )
         world_id = created.world.id
@@ -148,9 +148,9 @@ class UncountableAgeTest(WorldCase):
         assert team is not None
 
         for url in (
-            reverse("pennant_world", args=[world_id]),
-            reverse("pennant_club", args=[world_id]),
-            reverse("pennant_player_list", args=[world_id, team.id]),
+            ws_url("pennant_world", world_id),
+            ws_url("pennant_club", world_id),
+            ws_url("pennant_player_list", world_id, team.id),
         ):
             with self.subTest(url=url):
                 self.assertEqual(self.client.get(url, follow=True).status_code, 200, url)

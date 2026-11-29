@@ -13,12 +13,12 @@ import numpy as np
 from django.core.management import CommandError, call_command
 from django.test import SimpleTestCase
 
-from myapp.domain.pennant.world import WorldScope
 from myapp.domain.value_objects import ContractStatus, FieldingPosition, ForeignPlayerRules, Position
 from myapp.infrastructure import orm_models
 from myapp.infrastructure.repositories import DjangoGameRepository
 from myapp.management.commands.seed_virtual_games import LINEUP_SIZE, MAX_INNINGS, Command, _Outing, _Side
 
+from ..helpers import DEFAULT_WORKSPACE_KEY, real_scope
 from .base import BaseCase
 
 COMMAND = "seed_virtual_games"
@@ -44,7 +44,17 @@ TOTAL_ONE = ForeignPlayerRules(active=1, pitchers=None, batters=None)
 def run(*args) -> str:
     out = StringIO()
     call_command(
-        COMMAND, "--seed", "7", "--year", str(YEAR), "--games-per-pair", str(GAMES_PER_PAIR), *args, stdout=out
+        COMMAND,
+        "--workspace",
+        DEFAULT_WORKSPACE_KEY,
+        "--seed",
+        "7",
+        "--year",
+        str(YEAR),
+        "--games-per-pair",
+        str(GAMES_PER_PAIR),
+        *args,
+        stdout=out,
     )
     return out.getvalue()
 
@@ -126,6 +136,7 @@ class SeedGamesRosterTest(SeedGamesBase):
         )
         command = Command()
         command.rng = np.random.default_rng(1)
+        command._scope = real_scope()  # `handle` が `--workspace` から決める範囲
 
         roster = command._rosters(YEAR)[self.team.id]
 
@@ -138,7 +149,7 @@ class SeedGamesTest(SeedGamesBase):
     def setUp(self) -> None:
         super().setUp()
         self.output = run()
-        self.games = DjangoGameRepository(WorldScope.real()).find_all(YEAR)
+        self.games = DjangoGameRepository(real_scope()).find_all(YEAR)
 
     def test_creates_round_robin_within_season(self):
         pairs = len(self.teams) * (len(self.teams) - 1) // 2
@@ -361,7 +372,16 @@ class SeedGamesOptionsTest(SeedGamesBase):
 
     def test_rejects_non_positive_games_per_pair(self):
         with self.assertRaisesMessage(CommandError, "--games-per-pair"):
-            call_command(COMMAND, "--year", str(YEAR), "--games-per-pair", "0", stdout=StringIO())
+            call_command(
+                COMMAND,
+                "--workspace",
+                DEFAULT_WORKSPACE_KEY,
+                "--year",
+                str(YEAR),
+                "--games-per-pair",
+                "0",
+                stdout=StringIO(),
+            )
 
 
 class SeedGamesWithoutRostersTest(BaseCase):
@@ -389,7 +409,7 @@ class SeedGamesLeftHandersTest(SeedGamesBase):
             )
             orm_models.Player.objects.filter(id__in=infielder_ids).update(throws="左")
         run()
-        self.games = DjangoGameRepository(WorldScope.real()).find_all(YEAR)
+        self.games = DjangoGameRepository(real_scope()).find_all(YEAR)
 
     def test_no_left_hander_takes_catcher_second_third_or_short(self) -> None:
         left_ids = set(orm_models.Player.objects.filter(throws="左").values_list("id", flat=True))

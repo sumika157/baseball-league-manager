@@ -18,12 +18,10 @@ from datetime import date
 
 from django.db import transaction
 from django.test import TestCase
-from django.urls import reverse
 
 from myapp.domain.exceptions import AlreadyClosed, InvalidStaffTenure, InvalidWorld
 from myapp.domain.pennant.schedule import AdvanceTarget
 from myapp.domain.pennant.staff import Appointment, ManagerStyle, StaffMember, StaffRole
-from myapp.domain.pennant.world import WorldScope
 from myapp.infrastructure import orm_models
 from myapp.infrastructure.repositories import DjangoFixtureRepository, DjangoStaffRepository
 from myapp.presentation.views import (
@@ -33,6 +31,7 @@ from myapp.presentation.views import (
     build_pennant_world_service,
 )
 
+from ..helpers import make_league, real_scope, world_scope, ws_url
 from .world_case import YEAR, _register_club
 
 SEED = 13
@@ -55,7 +54,7 @@ class StaffCase(TestCase):
     def setUpTestData(cls):
         cls.league_ids = []
         for league_index in range(2):
-            league = orm_models.League.objects.create(name=f"監督{league_index}リーグ")
+            league = make_league(name=f"監督{league_index}リーグ")
             cls.league_ids.append(league.id)
             for index in range(3):
                 team = orm_models.Team.objects.create(league=league, name=f"監督{league_index}-{index}球団")
@@ -70,7 +69,7 @@ class StaffCase(TestCase):
     @classmethod
     def create_world(cls) -> int:
         return (
-            build_pennant_world_service()
+            build_pennant_world_service(real_scope())
             .create_world(
                 name="監督の世界",
                 owner_id=None,
@@ -98,12 +97,12 @@ class StaffCase(TestCase):
         return orm_models.PennantStaffMember.objects.filter(tenures__team__league__world_id=world_id).distinct()
 
     def finish_regular_season(self) -> None:
-        build_pennant_season_service(self.world_id).advance(AdvanceTarget.WEEK)
-        fixtures = DjangoFixtureRepository(WorldScope.pennant(self.world_id))
+        build_pennant_season_service(world_scope(self.world_id)).advance(AdvanceTarget.WEEK)
+        fixtures = DjangoFixtureRepository(world_scope(self.world_id))
         fixtures.remove(fixtures.find_all())
 
     def close(self) -> None:
-        build_pennant_offseason_service(self.world_id).close_season()
+        build_pennant_offseason_service(world_scope(self.world_id)).close_season()
 
     def plate_appearances(self):
         return list(
@@ -120,7 +119,7 @@ class StaffCase(TestCase):
         orm_models.PennantStaffMember.objects.filter(id=member_id).update(birth_date=birth)
 
     def repository(self, scope=None) -> DjangoStaffRepository:
-        return DjangoStaffRepository(scope or WorldScope.pennant(self.world_id))
+        return DjangoStaffRepository(scope or world_scope(self.world_id))
 
 
 class WorldCreationTest(StaffCase):
@@ -143,7 +142,7 @@ class WorldCreationTest(StaffCase):
 
     def test_deleting_the_world_deletes_its_staff(self):
         other = self.create_world()
-        build_pennant_world_service().delete_world(other)
+        build_pennant_world_service(real_scope()).delete_world(other)
 
         self.assertEqual(self.tenures(other), [])
         self.assertEqual(self.members().count(), len(self.teams), "他の世界の首脳陣は残る")
@@ -186,7 +185,7 @@ class CloseTest(StaffCase):
 
         own = [row for row in self.tenures() if row[0] == self.teams[0]]
         self.assertEqual(own, [(self.teams[0], YEAR, YEAR), (self.teams[0], YEAR + 1, None)])
-        changes = build_pennant_staff_view_service(self.world_id).manager_changes(YEAR)
+        changes = build_pennant_staff_view_service(world_scope(self.world_id)).manager_changes(YEAR)
         self.assertEqual([change.team_id for change in changes], [self.teams[0]])
         self.assertEqual(changes[0].predecessor_age, 69)
 
@@ -208,7 +207,9 @@ class CloseTest(StaffCase):
         self.close()
 
         self.assertEqual(self.tenures(), [(team_id, YEAR + 1, None) for team_id in self.teams])
-        history = build_pennant_staff_view_service(self.world_id).manager_history(self.teams[0], [YEAR, YEAR + 1])
+        history = build_pennant_staff_view_service(world_scope(self.world_id)).manager_history(
+            self.teams[0], [YEAR, YEAR + 1]
+        )
         self.assertEqual(history[0].name, "")
         self.assertTrue(history[1].name)
 
@@ -230,7 +231,7 @@ class RepositoryTest(StaffCase):
     def test_the_real_data_cannot_hold_staff(self):
         real_team = orm_models.Team.objects.filter(league_id=self.league_ids[0]).values_list("id", flat=True).first()
         with self.assertRaises(InvalidWorld):
-            self.repository(WorldScope.real()).apply(
+            self.repository(real_scope()).apply(
                 retirements=[], appointments=[Appointment(_newcomer(), real_team, StaffRole.MANAGER, YEAR + 1)]
             )
 
@@ -267,7 +268,7 @@ class ScreenTest(StaffCase):
         orm_models.PennantStaffMember.objects.filter(tenures__team_id=self.teams[0]).update(
             base_stealing=2, bunting=-1
         )
-        response = self.client.get(reverse("pennant_world", args=[self.world_id]))
+        response = self.client.get(ws_url("pennant_world", self.world_id))
         card = response.context["manager"]
         self.assertEqual((card.year, card.tenure_year), (YEAR, 1))
         self.assertEqual([cell.title for cell in card.tactics], ["継投", "代打", "盗塁", "犠打"])
@@ -278,7 +279,7 @@ class ScreenTest(StaffCase):
 
     def test_a_world_without_managers_shows_no_card(self):
         orm_models.PennantStaffTenure.objects.filter(team__league__world_id=self.world_id).delete()
-        response = self.client.get(reverse("pennant_world", args=[self.world_id]))
+        response = self.client.get(ws_url("pennant_world", self.world_id))
         self.assertIsNone(response.context["manager"])
         self.assertNotIn('id="manager"', response.content.decode())
 
@@ -288,13 +289,13 @@ class ScreenTest(StaffCase):
         self.finish_regular_season()
         self.close()
 
-        history = self.client.get(reverse("pennant_team_history", args=[self.world_id, self.teams[0]]))
+        history = self.client.get(ws_url("pennant_team_history", self.world_id, self.teams[0]))
         self.assertEqual(history.status_code, 200)
         ((_, manager),) = history.context["season_rows"]
         self.assertEqual(manager.name, old_name)
         self.assertIn("<th>監督</th>", history.content.decode())
 
-        offseason = self.client.get(reverse("pennant_offseason", args=[self.world_id, YEAR]))
+        offseason = self.client.get(ws_url("pennant_offseason", self.world_id, YEAR))
         content = offseason.content.decode()
         self.assertIn("監督の交代（1球団）", content)
         self.assertIn(f"{old_name}（71歳・退任）", content)

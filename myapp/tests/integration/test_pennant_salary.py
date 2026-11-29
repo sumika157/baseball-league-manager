@@ -19,7 +19,6 @@ from unittest import mock
 
 from django.contrib.auth.models import User
 from django.test import TestCase
-from django.urls import reverse
 
 from myapp.domain.exceptions import AlreadyClosed, InvalidSalaryContract, InvalidWorld, PlayerNotFound
 from myapp.domain.pennant.contract import Salary, SalaryContract
@@ -32,7 +31,6 @@ from myapp.infrastructure.queries import DjangoPayrollQuery
 from myapp.infrastructure.repositories import (
     DjangoFixtureRepository,
     DjangoSalaryContractRepository,
-    DjangoWorldRepository,
 )
 from myapp.presentation.views import (
     build_club_finance_service,
@@ -45,6 +43,7 @@ from myapp.presentation.views import (
     build_pennant_world_view,
 )
 
+from ..helpers import make_editor, make_league, make_stadium, real_scope, world_ledger, world_scope, ws_url
 from .world_case import YEAR, _register_club
 
 SEED = 17
@@ -62,11 +61,11 @@ class SalaryCase(TestCase):
 
     @classmethod
     def setUpTestData(cls):
-        cls.owner = User.objects.create_user("gm", password="x")
-        league = orm_models.League.objects.create(name="年俸リーグ")
-        other = orm_models.League.objects.create(name="相手リーグ")
+        cls.owner = make_editor(User.objects.create_user("gm", password="x"))
+        league = make_league(name="年俸リーグ")
+        other = make_league(name="相手リーグ")
         cls.league_id, cls.other_league_id = league.id, other.id
-        stadium = orm_models.Stadium.objects.create(name="年俸球場", city="東京", capacity=30000)
+        stadium = make_stadium(name="年俸球場", city="東京", capacity=30000)
         for index in range(3):
             team = orm_models.Team.objects.create(league=league, name=f"年俸{index}球団", home_stadium=stadium)
             _register_club(team, f"年{index}")
@@ -85,7 +84,7 @@ class SalaryCase(TestCase):
     @classmethod
     def create_world(cls) -> int:
         world_id = (
-            build_pennant_world_service()
+            build_pennant_world_service(real_scope())
             .create_world(
                 name="年俸の世界",
                 owner_id=None,
@@ -102,7 +101,7 @@ class SalaryCase(TestCase):
     # --- 道具 ---
 
     def scope(self) -> WorldScope:
-        return WorldScope.pennant(self.world_id)
+        return world_scope(self.world_id)
 
     def contracts(self) -> list[tuple[int, int, int, int]]:
         return list(
@@ -120,15 +119,15 @@ class SalaryCase(TestCase):
         )
 
     def finish_regular_season(self) -> None:
-        build_pennant_season_service(self.world_id).advance(AdvanceTarget.WEEK)
+        build_pennant_season_service(self.scope()).advance(AdvanceTarget.WEEK)
         fixtures = DjangoFixtureRepository(self.scope())
         fixtures.remove(fixtures.find_all())
 
     def close(self):
-        return build_pennant_offseason_service(self.world_id).close_season()
+        return build_pennant_offseason_service(self.scope()).close_season()
 
     def context(self):
-        return build_pennant_world_view().get_context(self.world_id)
+        return build_pennant_world_view(real_scope().workspace_id).get_context(self.world_id)
 
 
 class WorldCreationTest(SalaryCase):
@@ -147,14 +146,14 @@ class WorldCreationTest(SalaryCase):
 
     def test_deleting_the_world_deletes_its_contracts(self):
         self.assertTrue(self.contracts())
-        DjangoWorldRepository().delete(self.world_id)
+        world_ledger().delete(self.world_id)
         self.assertFalse(orm_models.PennantSalaryContract.objects.exists())
 
 
 class RepositoryTest(SalaryCase):
     def test_the_real_data_cannot_hold_contracts(self):
         with self.assertRaises(InvalidWorld):
-            DjangoSalaryContractRepository(WorldScope.real()).add_all(
+            DjangoSalaryContractRepository(real_scope()).add_all(
                 [SalaryContract.for_year(1, YEAR, Salary(MIN_REGISTERED_SALARY))]
             )
 
@@ -180,7 +179,7 @@ class RepositoryTest(SalaryCase):
     def test_reads_are_limited_to_the_world(self):
         other_world = self.create_world()
         mine = DjangoSalaryContractRepository(self.scope()).find_by_year(YEAR)
-        theirs = DjangoSalaryContractRepository(WorldScope.pennant(other_world)).find_by_year(YEAR)
+        theirs = DjangoSalaryContractRepository(world_scope(other_world)).find_by_year(YEAR)
         self.assertTrue(mine and theirs)
         self.assertFalse({c.player_id for c in mine} & {c.player_id for c in theirs})
         self.assertEqual(
@@ -252,8 +251,8 @@ class CloseTest(SalaryCase):
         orm_models.PennantSalaryContract.objects.filter(player__stints__team__league__world_id=self.world_id).delete()
         self.finish_regular_season()
         team_id = self.teams[0]
-        shown = build_pennant_payroll_view_service(self.world_id).team_salaries(team_id, YEAR)
-        finance = build_club_finance_service(self.world_id).year_rows(self.context(), YEAR, [team_id])[team_id]
+        shown = build_pennant_payroll_view_service(self.scope()).team_salaries(team_id, YEAR)
+        finance = build_club_finance_service(self.scope()).year_rows(self.context(), YEAR, [team_id])[team_id]
         assert finance.figures is not None
         self.assertEqual(finance.figures.payroll.amount, payroll(shown.values()), "いまの年度は補って人件費にする")
 
@@ -270,36 +269,36 @@ class CloseTest(SalaryCase):
         orm_models.PennantSalaryContract.objects.filter(
             player__stints__team__league__world_id=self.world_id, first_year=YEAR
         ).delete()
-        row = build_club_finance_service(self.world_id).year_rows(self.context(), YEAR, [self.teams[0]])[self.teams[0]]
+        row = build_club_finance_service(self.scope()).year_rows(self.context(), YEAR, [self.teams[0]])[self.teams[0]]
         self.assertIsNone(row.figures)
-        summary = build_offseason_view_service(self.world_id).get_summary(self.context(), YEAR)
+        summary = build_offseason_view_service(self.scope()).get_summary(self.context(), YEAR)
         assert summary is not None
         self.assertEqual(summary.finance, ())
 
 
 class ScreenTest(SalaryCase):
     def test_the_home_shows_the_payroll_card(self):
-        home = build_pennant_home_service(self.world_id).get_home(self.context(), include_advance=False)
+        home = build_pennant_home_service(self.scope()).get_home(self.context(), include_advance=False)
         assert home.payroll is not None
         own = DjangoPayrollQuery(self.scope()).members(years=[YEAR], team_ids=[self.teams[0]])
         self.assertEqual(home.payroll.total.amount, sum(m.salary or 0 for m in own))
         self.assertEqual(home.payroll.player_count, len(own))
         self.assertEqual(home.payroll.top.yen, max(m.salary or 0 for m in own))
         self.assertIsNone(home.payroll.previous_total, "開幕年の前の年は無い")
-        content = self.client.get(reverse("pennant_world", args=[self.world_id])).content.decode()
+        content = self.client.get(ws_url("pennant_world", self.world_id)).content.decode()
         self.assertIn(f"年俸（{YEAR}年）", content)
         self.assertIn(home.payroll.total.label, content)
 
     def test_the_player_page_and_the_club_table_show_salaries(self):
         member = DjangoPayrollQuery(self.scope()).members(years=[YEAR], team_ids=[self.teams[0]])[0]
         assert member.salary is not None
-        url = reverse("pennant_player_detail", args=[self.world_id, self.teams[0], member.player_id])
+        url = ws_url("pennant_player_detail", self.world_id, self.teams[0], member.player_id)
         response = self.client.get(url)
         self.assertContains(response, "年俸の推移")
         self.assertContains(response, Salary(member.salary).label)
 
         self.client.force_login(self.owner)
-        club = self.client.get(reverse("pennant_club", args=[self.world_id]))
+        club = self.client.get(ws_url("pennant_club", self.world_id))
         self.assertContains(club, '<th class="text-end">年俸</th>', count=1, html=False)
         # 年俸のセルは選手1人に1つ（列がずれない。セルを2回書いていた不具合の再発防止）
         content = club.content.decode()
@@ -310,7 +309,7 @@ class ScreenTest(SalaryCase):
         self.close()
         member = DjangoPayrollQuery(self.scope()).members(years=[YEAR], team_ids=[self.teams[0]])[0]
         orm_models.PennantSalaryContract.objects.filter(player_id=member.player_id, first_year=YEAR).delete()
-        rows = build_pennant_payroll_view_service(self.world_id).history(self.context(), member.player_id)
+        rows = build_pennant_payroll_view_service(self.scope()).history(self.context(), member.player_id)
         by_year = {row.year: row for row in rows}
         self.assertIsNone(by_year[YEAR].salary)
         self.assertEqual(by_year[YEAR].label, "—")
@@ -319,13 +318,13 @@ class ScreenTest(SalaryCase):
     def test_the_offseason_shows_the_renewals(self):
         self.finish_regular_season()
         result = self.close()
-        summary = build_offseason_view_service(self.world_id).get_summary(self.context(), YEAR)
+        summary = build_offseason_view_service(self.scope()).get_summary(self.context(), YEAR)
         assert summary is not None and summary.renewals is not None
         self.assertEqual(summary.renewals.total_count, result.renewal_count)
         self.assertEqual(summary.renewals.total_change, result.renewal_change)
         self.assertTrue(summary.renewals.own)
         changes = [row.change for row in summary.renewals.own]
         self.assertEqual(changes, sorted(changes, reverse=True))
-        content = self.client.get(reverse("pennant_offseason", args=[self.world_id, YEAR])).content.decode()
+        content = self.client.get(ws_url("pennant_offseason", self.world_id, YEAR)).content.decode()
         self.assertIn(f"契約更改（{YEAR}年 → {YEAR + 1}年）", content)
         self.assertIn(summary.renewals.own[0].after.label, content)

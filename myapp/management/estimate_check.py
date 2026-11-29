@@ -22,6 +22,7 @@ from myapp.domain.exceptions import DomainError
 from myapp.domain.pennant.ratings import PlayerRatings
 from myapp.domain.pennant.reinforcement import split_at_reviews
 from myapp.domain.pennant.schedule import ScheduleRules, default_opening_day, generate_schedule
+from myapp.domain.pennant.world import WorldScope
 from myapp.domain.simulation.engine import simulate_game
 from myapp.domain.simulation.fatigue import PitchingHistory
 from myapp.domain.simulation.levels import SeasonTally, UsageRow, UsageTally
@@ -282,8 +283,11 @@ def play_season(
     return season.batting, season.pitching, len(fixtures), rules.games_per_team
 
 
-def run_check(league_ids: Sequence[int], *, seed: int, year: int, say: Callable[[str], None]) -> None:
-    service = build_pennant_world_service()
+def run_check(
+    scope: WorldScope, league_ids: Sequence[int], *, seed: int, year: int, say: Callable[[str], None]
+) -> None:
+    """`scope`（実データの範囲）のリーグから推定し、1シーズンを回して比べる。DB には書かない。"""
+    service = build_pennant_world_service(scope)
     source = service.load_source(league_ids)
     players = source.active_players
     team_count = sum(len(teams) for teams in source.rosters)

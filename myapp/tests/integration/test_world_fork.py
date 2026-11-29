@@ -12,11 +12,11 @@ from django.contrib.auth.models import User
 from django.core.management import call_command
 from django.core.management.base import CommandError
 from django.db import IntegrityError, transaction
-from django.test import TestCase
 
 from myapp.application.pennant_world import PennantWorldService, WorldRepositories
 from myapp.domain.exceptions import InvalidSeason, InvalidWorld, LeagueNotFound, TeamNotFound, WorldNotFound
-from myapp.domain.pennant.world import World, WorldScope
+from myapp.domain.pennant.world import World
+from myapp.domain.workspace import WorkspaceQuota
 from myapp.infrastructure import orm_models
 from myapp.infrastructure.queries import DjangoFieldingTotalsQuery, DjangoSimulationContextQuery
 from myapp.infrastructure.repositories import (
@@ -30,13 +30,21 @@ from myapp.infrastructure.repositories import (
 )
 from myapp.presentation.views import build_pennant_world_service
 
-from ..helpers import TEST_YEAR, play_game
+from ..helpers import (
+    DEFAULT_WORKSPACE_KEY,
+    TEST_YEAR,
+    make_league,
+    make_workspace,
+    play_game,
+    real_scope,
+    world_ledger,
+    world_scope,
+)
 from .base import BaseCase
-from .test_world_isolation import CLASSIFICATION, GAME, LEAGUE, PLAYER
+from .test_world_isolation import BOTH, CLASSIFICATION, GAME, LEAGUE, PLAYER
 from .world_case import PENNANT_LEAGUE, PENNANT_TEAM, YEAR, WorldCase
 
 START = 2030
-REAL = WorldScope.real()
 
 
 def _real_counts() -> dict[str, int]:
@@ -95,7 +103,7 @@ class ForkTest(BaseCase):
             "start_year": START,
             "seed": 7,
         } | overrides
-        return build_pennant_world_service().create_world(**arguments)
+        return build_pennant_world_service(real_scope()).create_world(**arguments)
 
     def test_the_world_records_what_was_decided(self):
         self.assertEqual(
@@ -206,7 +214,7 @@ class ForkTest(BaseCase):
 
     def test_a_forked_world_can_be_read_through_its_scope(self):
         """集約経由で保存したものが、世界の範囲のリポジトリで往復して読める。"""
-        scope = WorldScope.pennant(self.world.id)
+        scope = world_scope(self.world.id)
         teams = DjangoTeamRepository(scope).find_all_with_roster()
 
         self.assertEqual({t.name for t in teams}, {self.team.name, self.rival.name})
@@ -216,14 +224,56 @@ class ForkTest(BaseCase):
         self.assertTrue(all(p.career[0].from_year == START for p in mine.players))
         self.assertEqual([league.name for league in DjangoLeagueRepository(scope).find_all()], [self.league.name])
 
+    def test_the_world_gets_a_workspace_and_its_leagues_do_not(self):
+        self.assertEqual(self.world.workspace_id, self.workspace.id)
+        leagues = orm_models.League.objects.filter(world=self.world)
+        self.assertTrue(leagues.exists())
+        self.assertEqual({league.workspace_id for league in leagues}, {None})
+
+    def test_the_world_belongs_to_the_workspace_of_the_scope(self):
+        """作った世界のワークスペースは、組み立て口に渡した範囲のもの（一時関数の id が最小のものではない）。
+
+        台帳もそのワークスペースで引ける（ほかのワークスペースの台帳には出ない）。W1b T3。
+        """
+        other = make_workspace(name="あとから作った")
+        league = make_league("他所のリーグ", workspace=other)
+        orm_models.Team.objects.create(league=league, name="他所の球団")
+        orm_models.Team.objects.create(league=league, name="他所の相手")
+
+        created = build_pennant_world_service(real_scope(other)).create_world(
+            name="他所の世界", owner_id=None, source_league_ids=[league.id], start_year=START, seed=1
+        )
+
+        self.assertLess(self.workspace.id, other.id)
+        self.assertEqual(orm_models.PennantWorld.objects.get(id=created.world.id).workspace_id, other.id)
+        self.assertEqual(world_ledger(other).find_by_id(created.world.id).workspace_id, other.id)
+        with self.assertRaises(WorldNotFound):
+            world_ledger().find_by_id(created.world.id)
+
     def test_the_league_name_is_unique_within_a_world(self):
         with self.assertRaises(IntegrityError), transaction.atomic():
-            orm_models.League.objects.create(name=self.league.name, world=self.world)
+            make_league(name=self.league.name, world=self.world)
 
     def test_the_league_name_is_still_unique_among_the_real_leagues(self):
         """world が NULL のどうしは一意制約で衝突しない。条件付きの制約で実データ側の一意性を保つ。"""
         with self.assertRaises(IntegrityError), transaction.atomic():
-            orm_models.League.objects.create(name=self.league.name)
+            make_league(name=self.league.name)
+
+    def test_a_league_of_another_workspace_cannot_be_a_source(self):
+        """分岐元は範囲のワークスペースのリーグだけ。他所のリーグ（同名でも）は LeagueNotFound で、世界を作らない。
+
+        W1a T6 の「同じ名前のリーグを2つ以上分岐元に選べない」検査は、名前がワークスペースの中で一意なので
+        今は届かない（安い保険として残してある。#172）。
+        """
+        other_workspace = make_workspace(name="別のワークスペース")
+        same_name = make_league(self.league.name, workspace=other_workspace)
+        before = (orm_models.PennantWorld.objects.count(), orm_models.League.objects.count())
+
+        for source_league_ids in ([same_name.id], [self.league.id, same_name.id]):
+            with self.subTest(source_league_ids=source_league_ids), self.assertRaises(LeagueNotFound):
+                self._fork(name="他所", source_league_ids=source_league_ids)
+
+        self.assertEqual((orm_models.PennantWorld.objects.count(), orm_models.League.objects.count()), before)
 
     def test_the_same_league_name_is_allowed_across_worlds(self):
         other = self._fork(name="別の世界")
@@ -240,7 +290,7 @@ class ForkContractTest(BaseCase):
         self.roster.register_player(self.team.id, "支配下", "18", "投手", from_year=TEST_YEAR)
         self.roster.register_player(self.team.id, "育成", "120", "投手", contract_label="育成", from_year=TEST_YEAR)
         orm_models.League.objects.filter(id=self.league.id).update(registered_player_limit=65)
-        self.created = build_pennant_world_service().create_world(
+        self.created = build_pennant_world_service(real_scope()).create_world(
             name="契約", owner_id=None, source_league_ids=[self.league.id], start_year=START, seed=7
         )
         self.world_id = self.created.world.id
@@ -261,7 +311,7 @@ class ForkContractTest(BaseCase):
 
     def test_a_developmental_player_is_not_a_simulation_candidate(self):
         """育成選手は試合に出られない（実データのスコアブックと同じ）。1軍の候補にも試合にも入らない。"""
-        teams = DjangoSimulationContextQuery(WorldScope.pennant(self.world_id)).teams()
+        teams = DjangoSimulationContextQuery(world_scope(self.world_id)).teams()
 
         names = {player.name for team in teams for player in team.players}
         self.assertIn("支配下", names)
@@ -272,9 +322,9 @@ class ForkOptionsTest(BaseCase):
     def setUp(self):
         super().setUp()
         self.skip_roster_check()
-        self.service_ = build_pennant_world_service()
+        self.service_ = build_pennant_world_service(real_scope())
         self.roster.register_player(self.team.id, "選手", 1, "内野手", from_year=TEST_YEAR)
-        self.second_league = orm_models.League.objects.create(name="第二リーグ", display_order=1)
+        self.second_league = make_league(name="第二リーグ", display_order=1)
         self.other_team = orm_models.Team.objects.create(league=self.second_league, name="第二のチーム")
 
     def _create(self, **overrides):
@@ -290,7 +340,7 @@ class ForkOptionsTest(BaseCase):
     def test_several_leagues_keep_the_order_given(self):
         created = self._create(source_league_ids=[self.second_league.id, self.league.id])
 
-        names = [league.name for league in DjangoLeagueRepository(WorldScope.pennant(created.world.id)).find_all()]
+        names = [league.name for league in DjangoLeagueRepository(world_scope(created.world.id)).find_all()]
         self.assertEqual(names, ["第二リーグ", self.league.name], "指定した順に並ぶ")
         self.assertEqual(created.league_count, 2)
         self.assertEqual(created.team_count, 3)
@@ -376,13 +426,16 @@ class ForkOptionsTest(BaseCase):
             )
 
         service = PennantWorldService(
-            real_leagues=DjangoLeagueRepository(REAL),
-            real_teams=DjangoTeamRepository(REAL),
-            real_fielding=DjangoFieldingTotalsQuery(REAL),
-            worlds=DjangoWorldRepository(),
+            real_leagues=DjangoLeagueRepository(real_scope()),
+            real_teams=DjangoTeamRepository(real_scope()),
+            real_fielding=DjangoFieldingTotalsQuery(real_scope()),
+            worlds=DjangoWorldRepository(real_scope().workspace_id),
             repositories_for=factory,  # type: ignore[arg-type]
             atomic=transaction.atomic,
             ensure_schedule=lambda world_id: False,
+            workspace_id=real_scope().workspace_id,
+            # create_world は上限を見ないので、値は何でもよい
+            quota=WorkspaceQuota(max_owned_workspaces=3, max_pennant_worlds=5, max_pennant_games=40000),
         )
 
         with self.assertRaises(RuntimeError):
@@ -397,35 +450,37 @@ class ForkOptionsTest(BaseCase):
         self.assertEqual(orm_models.PennantPlayerRatings.objects.count(), 0)
 
 
-class WorldRepositoryTest(TestCase):
+class WorldRepositoryTest(BaseCase):
     def test_a_world_round_trips(self):
-        repository = DjangoWorldRepository()
+        repository = world_ledger()
         owner = User.objects.create_user("gm", password="x")
 
-        saved = repository.save(World(name="世界", seed=2**40, start_year=2026, owner_id=owner.id))
+        saved = repository.save(
+            World(name="世界", seed=2**40, start_year=2026, owner_id=owner.id, workspace_id=self.workspace.id)
+        )
         loaded = repository.find_by_id(saved.id)
 
         self.assertEqual(loaded, saved)
         self.assertEqual(loaded.seed, 2**40)
 
     def test_the_newest_world_comes_first(self):
-        repository = DjangoWorldRepository()
-        first = repository.save(World(name="古い", seed=1, start_year=2026))
-        second = repository.save(World(name="新しい", seed=2, start_year=2026))
+        repository = world_ledger()
+        first = repository.save(World(name="古い", seed=1, start_year=2026, workspace_id=self.workspace.id))
+        second = repository.save(World(name="新しい", seed=2, start_year=2026, workspace_id=self.workspace.id))
 
         self.assertEqual([w.id for w in repository.find_all()], [second.id, first.id])
 
     def test_a_missing_world_is_not_found(self):
         with self.assertRaises(WorldNotFound):
-            DjangoWorldRepository().find_by_id(999)
+            world_ledger().find_by_id(999)
 
     def test_the_list_through_the_service(self):
-        DjangoWorldRepository().save(World(name="世界", seed=1, start_year=2026))
+        world_ledger().save(World(name="世界", seed=1, start_year=2026, workspace_id=self.workspace.id))
 
-        rows = build_pennant_world_service().list_worlds()
+        rows = build_pennant_world_service(real_scope()).list_worlds()
 
         self.assertEqual([row.name for row in rows], ["世界"])
-        self.assertEqual(build_pennant_world_service().get_world(rows[0].id).name, "世界")
+        self.assertEqual(build_pennant_world_service(real_scope()).get_world(rows[0].id).name, "世界")
 
 
 class DeleteWorldTest(WorldCase):
@@ -435,10 +490,12 @@ class DeleteWorldTest(WorldCase):
         """世界に属すモデルごとの行数（分類表の道をたどって数える）。"""
         counts = {}
         for name, (kind, route) in CLASSIFICATION.items():
-            if kind not in (LEAGUE, PLAYER, GAME):
+            if kind not in (LEAGUE, PLAYER, GAME, BOTH):
                 continue
             model = getattr(orm_models, name)
-            counts[name] = model.objects.filter(**{f"{route}__isnull": False}).count()
+            # 道は League までなので、世界に属すのは League の world が空でない行（League 自身は道が無い）
+            world_path = f"{route}__world" if route else "world"
+            counts[name] = model.objects.filter(**{f"{world_path}__isnull": False}).count()
         return counts
 
     def test_the_world_has_rows_in_every_table_before_deleting(self):
@@ -452,7 +509,7 @@ class DeleteWorldTest(WorldCase):
         self.assertGreater(counts["PennantPlayerRatings"], 0, "能力の行も世界に属す")
 
     def test_deleting_removes_every_row_of_the_world(self):
-        build_pennant_world_service().delete_world(self.world_id)
+        build_pennant_world_service(real_scope()).delete_world(self.world_id)
 
         for name, count in self._rows_in_world().items():
             self.assertEqual(count, 0, f"{name} に世界の行が残っています")
@@ -463,7 +520,7 @@ class DeleteWorldTest(WorldCase):
         player_id = self.pennant_players(self.pennant_team)[0]
         orm_models.PlayerFreeAgentDeclaration.objects.create(player_id=player_id, year=YEAR, kind="国内")
 
-        build_pennant_world_service().delete_world(self.world_id)
+        build_pennant_world_service(real_scope()).delete_world(self.world_id)
 
         self.assertFalse(orm_models.PlayerFreeAgentDeclaration.objects.filter(player_id=player_id).exists())
 
@@ -471,7 +528,7 @@ class DeleteWorldTest(WorldCase):
         before = _real_counts()
         real_lines = orm_models.GameBattingLine.objects.filter(game=self.real_game.id).count()
 
-        build_pennant_world_service().delete_world(self.world_id)
+        build_pennant_world_service(real_scope()).delete_world(self.world_id)
 
         self.assertEqual(_real_counts(), before)
         self.assertEqual(orm_models.GameBattingLine.objects.filter(game=self.real_game.id).count(), real_lines)
@@ -479,18 +536,18 @@ class DeleteWorldTest(WorldCase):
         self.assertEqual(self.league_view.get_standings(2026).rows[0].games_played, 1)
 
     def test_deleting_one_world_leaves_another_alone(self):
-        other = build_pennant_world_service().create_world(
+        other = build_pennant_world_service(real_scope()).create_world(
             name="別", owner_id=None, source_league_ids=[self.league.id], start_year=2030, seed=2
         )
-        other_scope = WorldScope.pennant(other.world.id)
+        other_scope = world_scope(other.world.id)
 
-        build_pennant_world_service().delete_world(self.world_id)
+        build_pennant_world_service(real_scope()).delete_world(self.world_id)
 
         self.assertEqual(len(DjangoTeamRepository(other_scope).find_all_with_roster()), 2)
         self.assertGreater(orm_models.PlayerStint.objects.filter(team__league__world_id=other.world.id).count(), 0)
 
     def test_deleting_a_world_with_a_managed_team_works(self):
-        created = build_pennant_world_service().create_world(
+        created = build_pennant_world_service(real_scope()).create_world(
             name="受け持ち",
             owner_id=None,
             source_league_ids=[self.league.id],
@@ -499,16 +556,16 @@ class DeleteWorldTest(WorldCase):
             managed_source_team_id=self.team.id,
         )
 
-        build_pennant_world_service().delete_world(created.world.id)
+        build_pennant_world_service(real_scope()).delete_world(created.world.id)
 
         self.assertFalse(orm_models.PennantWorld.objects.filter(id=created.world.id).exists())
 
     def test_deleting_a_missing_world_is_reported(self):
         with self.assertRaises(WorldNotFound):
-            build_pennant_world_service().delete_world(999999)
+            build_pennant_world_service(real_scope()).delete_world(999999)
 
     def test_the_pennant_marker_names_are_gone(self):
-        build_pennant_world_service().delete_world(self.world_id)
+        build_pennant_world_service(real_scope()).delete_world(self.world_id)
 
         self.assertFalse(orm_models.League.objects.filter(name=PENNANT_LEAGUE).exists())
         self.assertFalse(orm_models.Team.objects.filter(name=PENNANT_TEAM).exists())
@@ -524,7 +581,16 @@ class PennantCommandsTest(BaseCase):
         out = StringIO()
         managed = [] if "--managed-team" in args else ["--managed-team", str(self.team.id)]
         call_command(
-            "pennant_create", "--name", "コマンド", "--league", str(self.league.id), *managed, *args, stdout=out
+            "pennant_create",
+            "--workspace",
+            DEFAULT_WORKSPACE_KEY,
+            "--name",
+            "コマンド",
+            "--league",
+            str(self.league.id),
+            *managed,
+            *args,
+            stdout=out,
         )
         return out.getvalue()
 
@@ -553,7 +619,16 @@ class PennantCommandsTest(BaseCase):
     def test_pennant_create_requires_a_managed_team(self):
         """受け持ちの無い世界はコマンドでも作らない（画面では作成時に必須。同じにする）。"""
         with self.assertRaises(CommandError) as raised:
-            call_command("pennant_create", "--name", "x", "--league", str(self.league.id), stdout=StringIO())
+            call_command(
+                "pennant_create",
+                "--workspace",
+                DEFAULT_WORKSPACE_KEY,
+                "--name",
+                "x",
+                "--league",
+                str(self.league.id),
+                stdout=StringIO(),
+            )
 
         self.assertIn("--managed-team", str(raised.exception))
         self.assertEqual(orm_models.PennantWorld.objects.count(), 0)
@@ -566,7 +641,18 @@ class PennantCommandsTest(BaseCase):
 
     def test_pennant_create_reports_a_domain_error_as_a_command_error(self):
         with self.assertRaises(CommandError) as raised:
-            call_command("pennant_create", "--name", "x", "--league", "9999", "--managed-team", "1", stdout=StringIO())
+            call_command(
+                "pennant_create",
+                "--workspace",
+                DEFAULT_WORKSPACE_KEY,
+                "--name",
+                "x",
+                "--league",
+                "9999",
+                "--managed-team",
+                "1",
+                stdout=StringIO(),
+            )
 
         self.assertIn("リーグが見つかりません", str(raised.exception))
 
@@ -578,6 +664,21 @@ class PennantCommandsTest(BaseCase):
 
         self.assertEqual(orm_models.PennantWorld.objects.count(), 0)
         self.assertEqual(orm_models.Team.objects.count(), 2, "実データの球団は残る")
+
+    def test_pennant_delete_finds_a_world_of_another_workspace_by_its_row(self):
+        """`--world` の世界のワークスペースは、世界の行から導く（一時関数のワークスペースの台帳では見つからない）。"""
+        other = make_workspace(name="あとから作った")
+        league = make_league("他所のリーグ", workspace=other)
+        orm_models.Team.objects.create(league=league, name="他所の球団")
+        orm_models.Team.objects.create(league=league, name="他所の相手")
+        created = build_pennant_world_service(real_scope(other)).create_world(
+            name="他所の世界", owner_id=None, source_league_ids=[league.id], start_year=START, seed=1
+        )
+
+        call_command("pennant_delete", "--world", str(created.world.id), stdout=StringIO())
+
+        self.assertFalse(orm_models.PennantWorld.objects.filter(id=created.world.id).exists())
+        self.assertEqual(orm_models.League.objects.filter(id=league.id).count(), 1, "他所の実データは残る")
 
     def test_pennant_delete_reports_a_missing_world(self):
         with self.assertRaises(CommandError):

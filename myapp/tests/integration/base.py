@@ -19,6 +19,10 @@ from ..helpers import (
     build_league_view_service,
     build_roster_service,
     build_team_view_service,
+    default_workspace,
+    make_league,
+    make_stadium,
+    real_scope,
 )
 
 # 世界の作成の名簿の検査（`skip_roster_check` が外すもの）
@@ -26,6 +30,7 @@ ROSTER_CHECK = "myapp.application.pennant_world.ensure_roster_playable"
 
 
 class BaseCase(TestCase):
+    workspace: orm_models.Workspace
     league: orm_models.League
     stadium: orm_models.Stadium
     team: orm_models.Team
@@ -33,16 +38,18 @@ class BaseCase(TestCase):
 
     @classmethod
     def setUpTestData(cls):
-        cls.league = orm_models.League.objects.create(name="テストリーグ")
-        cls.stadium = orm_models.Stadium.objects.create(name="テスト球場", city="東京")
+        cls.workspace = default_workspace()
+        cls.league = make_league("テストリーグ", workspace=cls.workspace)
+        cls.stadium = make_stadium("テスト球場", workspace=cls.workspace, city="東京")
         cls.team = orm_models.Team.objects.create(league=cls.league, name="テストチーム", home_stadium=cls.stadium)
         cls.rival = orm_models.Team.objects.create(league=cls.league, name="相手チーム")
 
     def setUp(self):
-        self.league_view = build_league_view_service()
-        self.roster = build_roster_service()
-        self.game_view = build_game_view_service()
-        self.team_view = build_team_view_service()
+        scope = real_scope()
+        self.league_view = build_league_view_service(scope)
+        self.roster = build_roster_service(scope)
+        self.game_view = build_game_view_service(scope)
+        self.team_view = build_team_view_service(scope)
 
     def skip_roster_check(self) -> None:
         """世界の作成の名簿の検査を外す。

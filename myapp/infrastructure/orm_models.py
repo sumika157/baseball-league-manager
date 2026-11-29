@@ -10,6 +10,12 @@
 from django.conf import settings
 from django.db import models
 
+from ..domain.entities import (
+    LEAGUE_NAME_MAX_LENGTH,
+    STADIUM_CITY_MAX_LENGTH,
+    STADIUM_NAME_MAX_LENGTH,
+    TEAM_NAME_MAX_LENGTH,
+)
 from ..domain.pennant.development import DevelopmentDecision
 from ..domain.pennant.draft_meeting import DraftActionKind
 from ..domain.pennant.draft_order import DraftOrderRule
@@ -21,7 +27,9 @@ from ..domain.services.rankings import Title
 from ..domain.simulation.ratings import BatterRatings, GrowthType, PitcherRatings
 from ..domain.simulation.tactics import TacticAxis, TacticLevel
 from ..domain.value_objects import (
+    BACK_NAME_MAX_LENGTH,
     DEFAULT_REGISTERED_PLAYER_LIMIT,
+    PROFILE_TEXT_MAX_LENGTH,
     AcquisitionRoute,
     AdvanceReason,
     Base,
@@ -38,6 +46,9 @@ from ..domain.value_objects import (
     Position,
     StadiumProfile,
 )
+from ..domain.workspace import KEY_LENGTH as WORKSPACE_KEY_LENGTH
+from ..domain.workspace import MAX_NAME_LENGTH as WORKSPACE_NAME_MAX_LENGTH
+from ..domain.workspace import TOKEN_DIGEST_LENGTH, InvitedRole, Visibility
 
 # 守備位置の選択肢はドメインの Position を唯一の出典とする。
 POSITION_CHOICES = [(position.value, position.value) for position in Position]
@@ -73,6 +84,74 @@ ERROR_KIND_CHOICES = [(k.value, k.value) for k in ErrorKind]
 BASE_CHOICES = [(base.value, base.label) for base in Base]
 # 打球の処理経路（スコアブックの 6-3）は守備位置をこの記号で連ねて1列に持つ
 FIELDED_BY_SEPARATOR = "-"
+# 公開範囲の選択肢もドメインの Visibility が唯一の出典
+VISIBILITY_CHOICES = Visibility.choices()
+VISIBILITY_MAX_LENGTH = max(len(member.value) for member in Visibility)
+# 招待の役割の選択肢もドメインの InvitedRole が唯一の出典
+INVITED_ROLE_CHOICES = InvitedRole.choices()
+INVITED_ROLE_MAX_LENGTH = max(len(member.value) for member in InvitedRole)
+
+
+class Workspace(models.Model):
+    """ワークスペース。データ（リーグ・球場・ペナントの世界）の持ち主ごとの区切り。
+
+    リーグ・球場・世界は `workspace` でここに属す（ペナントのリーグは世界経由）。
+    ここには持ち主と公開範囲だけを置き、権限の判定はドメイン側が行う。
+    """
+
+    key = models.CharField(
+        max_length=WORKSPACE_KEY_LENGTH,
+        unique=True,
+        verbose_name="キー",
+        help_text=f"URL に入れる識別子（英小文字と数字の{WORKSPACE_KEY_LENGTH}文字）。",
+    )
+    name = models.CharField(max_length=WORKSPACE_NAME_MAX_LENGTH, verbose_name="ワークスペース名")
+    owner = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="owned_workspaces",
+        verbose_name="持ち主",
+        help_text="このワークスペースの全権を持つユーザー。",
+    )
+    visibility = models.CharField(
+        max_length=VISIBILITY_MAX_LENGTH,
+        choices=VISIBILITY_CHOICES,
+        verbose_name="公開範囲",
+        help_text="誰が閲覧できるか。",
+    )
+    created_at = models.DateTimeField(auto_now_add=True, verbose_name="作成日時")
+
+    class Meta:
+        verbose_name = "ワークスペース"
+        verbose_name_plural = "ワークスペース"
+        ordering = ["id"]
+
+    def __str__(self) -> str:
+        return self.name
+
+
+class WorkspaceEditor(models.Model):
+    """ワークスペースの編集者（持ち主のほかに、全体を編集できるユーザー）。"""
+
+    workspace = models.ForeignKey(
+        Workspace, on_delete=models.CASCADE, related_name="editors", verbose_name="ワークスペース"
+    )
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="workspace_editings",
+        verbose_name="編集者",
+    )
+
+    class Meta:
+        verbose_name = "ワークスペースの編集者"
+        verbose_name_plural = "ワークスペースの編集者"
+        constraints = [
+            models.UniqueConstraint(fields=["workspace", "user"], name="unique_workspace_editor"),
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.workspace} / {self.user}"
 
 
 class PennantWorld(models.Model):
@@ -92,6 +171,13 @@ class PennantWorld(models.Model):
         related_name="pennant_worlds",
         verbose_name="オーナー",
         help_text="この世界を遊ぶユーザー。ペナントの書き込みはこの人だけに許します。",
+    )
+    workspace = models.ForeignKey(
+        Workspace,
+        on_delete=models.PROTECT,
+        related_name="pennant_worlds",
+        verbose_name="ワークスペース",
+        help_text="この世界が属すワークスペース。",
     )
     seed = models.PositiveBigIntegerField(verbose_name="乱数のシード")
     managed_team = models.ForeignKey(
@@ -135,7 +221,7 @@ class PennantWorld(models.Model):
 
 
 class League(models.Model):
-    name = models.CharField(max_length=50, verbose_name="リーグ名")
+    name = models.CharField(max_length=LEAGUE_NAME_MAX_LENGTH, verbose_name="リーグ名")
     # 空なら実データ。実データとペナントの世界は、このリーグの帰属で分ける
     world = models.ForeignKey(
         PennantWorld,
@@ -145,6 +231,15 @@ class League(models.Model):
         related_name="leagues",
         verbose_name="世界",
         help_text="空なら実データのリーグです。",
+    )
+    workspace = models.ForeignKey(
+        Workspace,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="leagues",
+        verbose_name="ワークスペース",
+        help_text="実データのリーグが属すワークスペース。ペナントのリーグは空で、世界から決まります。",
     )
     created_at = models.DateTimeField(auto_now_add=True, verbose_name="登録日時")
     # 管理画面でドラッグして並べ替えた結果がここに入る
@@ -198,12 +293,23 @@ class League(models.Model):
         # 手動の並び順を既定とし、未設定どうしは名前で安定させる
         ordering = ["display_order", "name"]
         constraints = [
-            # リーグ名の一意性は世界の中で保つ。world が NULL のどうしは一意制約で
-            # 衝突しないため、条件を付けないと実データ側の一意性が消える
+            # 実データのリーグ名はワークスペースの中で一意にする。ペナントのリーグは workspace が NULL で
+            # 一意制約に引っかからないが、世界の中の一意は下の unique_world_league_name が保つ
             models.UniqueConstraint(
-                fields=["name"], condition=models.Q(world__isnull=True), name="unique_real_league_name"
+                fields=["workspace", "name"],
+                name="unique_workspace_league_name",
+                violation_error_message="同じワークスペースに同じ名前のリーグがあります。",
             ),
             models.UniqueConstraint(fields=["world", "name"], name="unique_world_league_name"),
+            # 実データのリーグは workspace だけ、ペナントのリーグは world だけを持つ（ちょうど片方）
+            models.CheckConstraint(
+                condition=(
+                    models.Q(workspace__isnull=False, world__isnull=True)
+                    | models.Q(workspace__isnull=True, world__isnull=False)
+                ),
+                name="league_workspace_xor_world",
+                violation_error_message="リーグはワークスペースか世界のどちらか一方にだけ属します。",
+            ),
         ]
 
     def __str__(self) -> str:
@@ -217,8 +323,15 @@ class Stadium(models.Model):
     SURFACE_CHOICES = [(s, s) for s in StadiumProfile.SURFACES]
     ROOF_CHOICES = [(r, r) for r in StadiumProfile.ROOFS]
 
-    name = models.CharField(max_length=100, unique=True, verbose_name="球場名")
-    city = models.CharField(max_length=100, blank=True, verbose_name="所在地")
+    name = models.CharField(max_length=STADIUM_NAME_MAX_LENGTH, verbose_name="球場名")
+    workspace = models.ForeignKey(
+        Workspace,
+        on_delete=models.PROTECT,
+        related_name="stadiums",
+        verbose_name="ワークスペース",
+        help_text="この球場が属すワークスペース。",
+    )
+    city = models.CharField(max_length=STADIUM_CITY_MAX_LENGTH, blank=True, verbose_name="所在地")
     capacity = models.PositiveIntegerField(null=True, blank=True, verbose_name="収容人数")
     surface = models.CharField(max_length=10, choices=SURFACE_CHOICES, blank=True, verbose_name="グラウンド")
     roof = models.CharField(
@@ -234,6 +347,13 @@ class Stadium(models.Model):
         verbose_name = "球場"
         verbose_name_plural = "球場"
         ordering = ["name"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["workspace", "name"],
+                name="unique_workspace_stadium_name",
+                violation_error_message="同じワークスペースに同じ名前の球場があります。",
+            ),
+        ]
 
     def __str__(self) -> str:
         return self.name
@@ -241,7 +361,7 @@ class Stadium(models.Model):
 
 class Team(models.Model):
     league = models.ForeignKey(League, on_delete=models.CASCADE, related_name="teams", verbose_name="リーグ")
-    name = models.CharField(max_length=100, verbose_name="チーム名")
+    name = models.CharField(max_length=TEAM_NAME_MAX_LENGTH, verbose_name="チーム名")
     home_stadium = models.ForeignKey(
         Stadium,
         on_delete=models.SET_NULL,
@@ -254,13 +374,17 @@ class Team(models.Model):
     display_order = models.PositiveIntegerField(default=0, verbose_name="表示順")
     # チーム担当者。ログインすれば誰でも全チームを編集できた状態をやめ、
     # 担当者はこのチームが関わる範囲（ロスター・このチームが絡む試合）だけ
-    # 編集できるようにする。管理ユーザー（is_staff）は担当者に関わらず全権を持つ
+    # 編集できるようにする。ワークスペースの持ち主・編集者は担当者に関わらず全体を編集できる
+    # （判定は domain の WorkspaceAccess。管理ユーザー（is_staff）はサイトでは何の権限も持たない。W2 T5）。
     managers = models.ManyToManyField(
         settings.AUTH_USER_MODEL,
         blank=True,
         related_name="managed_teams",
         verbose_name="担当者",
-        help_text="このチームの選手・試合を編集できるユーザー。管理ユーザーは常に編集できます。",
+        help_text=(
+            "このチームの選手・試合を編集できるユーザー。ワークスペースの持ち主・編集者は担当に関わらず全チームを編集できます。"
+            "管理画面に入れること（スタッフ権限）は、サイトでの編集の権限に何も足しません。"
+        ),
     )
 
     class Meta:
@@ -273,6 +397,37 @@ class Team(models.Model):
         return self.name
 
 
+class WorkspaceInvitation(models.Model):
+    """ワークスペースへの招待（W4。#80）。期限内に1回だけ使え、受諾したら消す。
+
+    トークンそのものは持たず、SHA-256 のダイジェストだけを持つ（リンクは発行の直後に1回だけ見せる）。
+    招待できるのは持ち主だけなので、作った人の列は持たない（持ち主と同じ事実の出典が2つになる）。
+    """
+
+    workspace = models.ForeignKey(
+        Workspace, on_delete=models.CASCADE, related_name="invitations", verbose_name="ワークスペース"
+    )
+    token_digest = models.CharField(max_length=TOKEN_DIGEST_LENGTH, unique=True, verbose_name="トークンのダイジェスト")
+    role = models.CharField(max_length=INVITED_ROLE_MAX_LENGTH, choices=INVITED_ROLE_CHOICES, verbose_name="役割")
+    teams = models.ManyToManyField(
+        Team,
+        blank=True,
+        related_name="invitations",
+        verbose_name="担当チーム",
+        help_text="役割が「担当チームを編集」のときに、受諾した人が担当になるチーム（このワークスペースの実データのチーム）。",
+    )
+    expires_at = models.DateTimeField(verbose_name="期限")
+    created_at = models.DateTimeField(auto_now_add=True, verbose_name="作成日時")
+
+    class Meta:
+        verbose_name = "ワークスペースへの招待"
+        verbose_name_plural = "ワークスペースへの招待"
+        ordering = ["id"]
+
+    def __str__(self) -> str:
+        return f"{self.workspace} / {self.get_role_display()}"
+
+
 class Player(models.Model):
     """選手。所属チームと背番号は在籍（PlayerStint）が持つ。
 
@@ -280,9 +435,9 @@ class Player(models.Model):
     """
 
     name = models.CharField(max_length=100, verbose_name="選手名")
-    name_kana = models.CharField(max_length=100, blank=True, verbose_name="よみがな")
+    name_kana = models.CharField(max_length=PROFILE_TEXT_MAX_LENGTH, blank=True, verbose_name="よみがな")
     back_name = models.CharField(
-        max_length=20,
+        max_length=BACK_NAME_MAX_LENGTH,
         blank=True,
         verbose_name="背ネーム",
         help_text="ユニフォーム背面のアルファベット表記。",
@@ -301,7 +456,7 @@ class Player(models.Model):
     bats = models.CharField(max_length=2, choices=HANDEDNESS_CHOICES, blank=True, verbose_name="打")
     height_cm = models.PositiveIntegerField(null=True, blank=True, verbose_name="身長(cm)")
     weight_kg = models.PositiveIntegerField(null=True, blank=True, verbose_name="体重(kg)")
-    birthplace = models.CharField(max_length=100, blank=True, verbose_name="出身地")
+    birthplace = models.CharField(max_length=PROFILE_TEXT_MAX_LENGTH, blank=True, verbose_name="出身地")
     # ドラフトの指名（ドメインの `DraftPick`）。年が空ならドラフトを経ていない（外国人選手など）。入団年は持たない
     draft_year = models.IntegerField(
         null=True, blank=True, verbose_name="ドラフト年", help_text="指名された年。入団はふつうその翌年です。"
@@ -314,10 +469,10 @@ class Player(models.Model):
     )
     is_development_draft = models.BooleanField(default=False, verbose_name="育成ドラフト")
     # プロ入り前の経歴。通った所だけ埋める
-    high_school = models.CharField(max_length=100, blank=True, verbose_name="出身高校")
-    university = models.CharField(max_length=100, blank=True, verbose_name="出身大学")
-    corporate_team = models.CharField(max_length=100, blank=True, verbose_name="出身社会人チーム")
-    nationality = models.CharField(max_length=100, blank=True, verbose_name="国籍")
+    high_school = models.CharField(max_length=PROFILE_TEXT_MAX_LENGTH, blank=True, verbose_name="出身高校")
+    university = models.CharField(max_length=PROFILE_TEXT_MAX_LENGTH, blank=True, verbose_name="出身大学")
+    corporate_team = models.CharField(max_length=PROFILE_TEXT_MAX_LENGTH, blank=True, verbose_name="出身社会人チーム")
+    nationality = models.CharField(max_length=PROFILE_TEXT_MAX_LENGTH, blank=True, verbose_name="国籍")
     is_foreign_player = models.BooleanField(
         default=False,
         verbose_name="外国人選手",

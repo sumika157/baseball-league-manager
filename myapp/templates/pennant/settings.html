@@ -1,4 +1,5 @@
 {% extends 'myapp/base.html' %}
+{% load scoped %}
 
 {% block title %}設定 - {{ world.name }} - ペナント - Baseball Manager{% endblock %}
 
@@ -46,7 +47,7 @@
     <p class="stat-muted mb-3" style="font-size: 0.8125rem;">{{ settings.draft_order_rule.description }}</p>
 
     {% if draft_form %}
-      <form method="post" action="{% url 'pennant_draft_order_settings' world.world_id %}">
+      <form method="post" action="{% workspace_url 'pennant_draft_order_settings' world.world_id %}">
         {% csrf_token %}
         {% with form=draft_form %}{% include 'pennant/_draft_order_field.html' %}{% endwith %}
         <p class="stat-muted" style="font-size: 0.8125rem;">変えた規則は、次にシーズンを締めるときのドラフト会議から使います。締めた年の新人の指名はそのままです。</p>

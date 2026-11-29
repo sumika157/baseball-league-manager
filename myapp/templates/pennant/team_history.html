@@ -53,7 +53,7 @@
           <tbody>
             {% for season, manager in season_rows %}
               <tr>
-                <td class="tabular-nums"><a href="{% url 'pennant_standings_by_year' world.world_id season.year %}">{{ season.year }}年</a></td>
+                <td class="tabular-nums"><a href="{% workspace_url 'pennant_standings_by_year' world.world_id season.year %}">{{ season.year }}年</a></td>
                 <td class="text-end tabular-nums stat-key">{{ season.rank }}位<span class="stat-muted fw-normal">/{{ season.team_count }}</span></td>
                 <td class="text-end tabular-nums">{{ season.wins }}</td>
                 <td class="text-end tabular-nums">{{ season.losses }}</td>
@@ -62,7 +62,7 @@
                 <td class="text-end tabular-nums">{{ season.games_behind }}</td>
                 <td>{% if season.is_champion %}<span class="badge bg-primary">優勝</span>{% endif %}</td>
                 {% if history.postseason_title %}
-                  <td>{% if season.postseason %}<a href="{% url 'pennant_postseason_by_year' world.world_id season.year %}">{% if season.won_postseason %}<span class="badge bg-primary">{{ season.postseason }}</span>{% else %}{{ season.postseason }}{% endif %}</a>{% else %}<span class="stat-muted">—</span>{% endif %}</td>
+                  <td>{% if season.postseason %}<a href="{% workspace_url 'pennant_postseason_by_year' world.world_id season.year %}">{% if season.won_postseason %}<span class="badge bg-primary">{{ season.postseason }}</span>{% else %}{{ season.postseason }}{% endif %}</a>{% else %}<span class="stat-muted">—</span>{% endif %}</td>
                 {% endif %}
                 <td class="text-end tabular-nums">{% if season.popularity is not None %}{{ season.popularity }}{% else %}<span class="stat-muted">—</span>{% endif %}</td>
                 <td class="text-end tabular-nums">{% if season.attendance_text %}{{ season.attendance_text }}{% else %}<span class="stat-muted">—</span>{% endif %}</td>
@@ -80,5 +80,5 @@
     <div class="empty-state">まだ終わったシーズンがありません。シーズンを終えると、ここに年ごとの成績が並びます。</div>
   </div>
 {% endif %}
-<p><a href="{% url 'pennant_history' world.world_id %}">歴代の記録を見る →</a></p>
+<p><a href="{% workspace_url 'pennant_history' world.world_id %}">歴代の記録を見る →</a></p>
 {% endblock %}

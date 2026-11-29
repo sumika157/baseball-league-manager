@@ -8,9 +8,6 @@
 
 from datetime import date
 
-from django.urls import reverse
-
-from myapp.domain.pennant.world import WorldScope
 from myapp.domain.value_objects import BattingLine, InningsPitched, PitchingLine
 from myapp.infrastructure import orm_models
 from myapp.infrastructure.queries import DjangoGameListQuery
@@ -24,7 +21,9 @@ from ..helpers import (
     login_as_manager,
     play_game,
     post_game_scorebook_day_unrecorded,
+    real_scope,
     register_lineup,
+    ws_url,
 )
 from .base import BaseCase
 
@@ -37,7 +36,7 @@ class UnrecordedGameTest(BaseCase):
 
     def _register(self, *, day=1):
         """登録しただけの試合。"""
-        return build_recording_service().create_game(
+        return build_recording_service(real_scope()).create_game(
             year=2026, played_on=date(2026, 4, day), home_team_id=self.team.id, away_team_id=self.rival.id
         )
 
@@ -95,7 +94,7 @@ class UnrecordedGameTest(BaseCase):
 
         self.assertEqual(self.team_view.get_team_totals(self.team.id).games, 1)
         self.assertEqual(
-            DjangoGameListQuery(WorldScope.real()).count_by_team(year=2026), {self.team.id: 1, self.rival.id: 1}
+            DjangoGameListQuery(real_scope()).count_by_team(year=2026), {self.team.id: 1, self.rival.id: 1}
         )
 
     def test_an_unrecorded_game_does_not_move_the_qualification_denominator(self):
@@ -145,7 +144,7 @@ class UnrecordedGameTest(BaseCase):
     def test_the_game_list_says_unrecorded_instead_of_a_tie(self):
         self._register()
 
-        response = self.client.get(reverse("game_list"), {"year": 2026})
+        response = self.client.get(ws_url("game_list"), {"year": 2026})
 
         self.assertContains(response, "未記録")
         self.assertNotContains(response, "引分")
@@ -154,7 +153,7 @@ class UnrecordedGameTest(BaseCase):
     def test_a_recorded_tie_is_still_a_tie(self):
         play_game(self.team, self.rival, home_score=2, away_score=2)
 
-        response = self.client.get(reverse("game_list"), {"year": 2026})
+        response = self.client.get(ws_url("game_list"), {"year": 2026})
 
         self.assertContains(response, "引分")
         self.assertNotContains(response, "未記録")
@@ -162,7 +161,7 @@ class UnrecordedGameTest(BaseCase):
     def test_the_game_detail_says_unrecorded(self):
         game = self._register()
 
-        response = self.client.get(reverse("game_detail", args=[game.id]))
+        response = self.client.get(ws_url("game_detail", game.id))
 
         self.assertContains(response, "未記録")
         self.assertNotContains(response, "引分")
@@ -171,7 +170,7 @@ class UnrecordedGameTest(BaseCase):
     def test_no_winner_is_marked_on_an_unrecorded_game(self):
         self._register()
 
-        rows = DjangoGameListQuery(WorldScope.real()).list_rows(year=2026)
+        rows = DjangoGameListQuery(real_scope()).list_rows(year=2026)
 
         self.assertEqual([(row.is_recorded, row.winner_team_id) for row in rows], [(False, None)])
 
@@ -179,7 +178,7 @@ class UnrecordedGameTest(BaseCase):
         play_game(self.team, self.rival, home_score=4, away_score=1, day=1)
         self._register(day=2)
 
-        response = self.client.get(reverse("league_detail", args=[self.league.id]))
+        response = self.client.get(ws_url("league_detail", self.league.id))
 
         self.assertContains(response, "未記録")
         self.assertNotContains(response, "0 - 0")
@@ -190,7 +189,7 @@ class UnrecordedGameTest(BaseCase):
         play_game(self.team, self.rival, home_score=4, away_score=1, day=1)
         self._register(day=2)
 
-        response = self.client.get(reverse("dashboard"))
+        response = self.client.get(ws_url("dashboard"))
 
         self.assertContains(response, "4 - 1")
         self.assertNotContains(response, "0 - 0")
@@ -235,8 +234,8 @@ class RecordedConditionMatchesTheDomainTest(BaseCase):
         )
         cases["打席だけ"] = with_plate_appearance
 
-        repository = DjangoGameRepository(WorldScope.real())
-        query = DjangoGameListQuery(WorldScope.real())
+        repository = DjangoGameRepository(real_scope())
+        query = DjangoGameListQuery(real_scope())
         by_id_light = {game.id: game.is_recorded for game in query.list_for_standings()}
         by_id_row = {row.id: row.is_recorded for row in query.list_rows()}
 

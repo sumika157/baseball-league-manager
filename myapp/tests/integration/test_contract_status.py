@@ -4,18 +4,14 @@ from importlib import import_module
 
 from django.apps import apps as django_apps
 from django.contrib.auth.models import User
-from django.urls import reverse
 
 from myapp.domain.exceptions import InvalidContract, RegisteredPlayerLimitExceeded
-from myapp.domain.pennant.world import WorldScope
 from myapp.domain.value_objects import ContractStatus
 from myapp.infrastructure import orm_models
 from myapp.infrastructure.repositories import DjangoLeagueRepository, DjangoTeamRepository
 
-from ..helpers import TEST_YEAR, build_roster_service, login_as_manager
+from ..helpers import TEST_YEAR, build_roster_service, login_as_manager, real_scope, ws_url
 from .base import BaseCase
-
-REAL = WorldScope.real()
 
 DEVELOPMENTAL = ContractStatus.DEVELOPMENTAL.value
 
@@ -25,9 +21,9 @@ class ContractRepositoryTest(BaseCase):
         player = self.roster.register_player(
             self.team.id, "育成", 120, "投手", contract_label=DEVELOPMENTAL, from_year=TEST_YEAR
         )
-        build_roster_service().promote_player(self.team.id, player.id, 30, year=2026)
+        build_roster_service(real_scope()).promote_player(self.team.id, player.id, 30, year=2026)
 
-        team = DjangoTeamRepository(REAL).find_by_id(self.team.id)
+        team = DjangoTeamRepository(real_scope()).find_by_id(self.team.id)
         stint = team.current_stint(team.find_player(player.id))
         self.assertIs(stint.signed_as, ContractStatus.DEVELOPMENTAL)
         self.assertEqual(stint.promoted_year, 2026)
@@ -38,11 +34,11 @@ class ContractRepositoryTest(BaseCase):
         self.assertEqual(row.number_before_promotion, "120")
 
     def test_league_limit_round_trips(self):
-        self.assertEqual(DjangoLeagueRepository(REAL).find_by_id(self.league.id).registered_player_limit, 70)
+        self.assertEqual(DjangoLeagueRepository(real_scope()).find_by_id(self.league.id).registered_player_limit, 70)
 
         orm_models.League.objects.filter(id=self.league.id).update(registered_player_limit=None)
 
-        self.assertIsNone(DjangoLeagueRepository(REAL).find_by_id(self.league.id).registered_player_limit)
+        self.assertIsNone(DjangoLeagueRepository(real_scope()).find_by_id(self.league.id).registered_player_limit)
 
 
 class ContractBackfillTest(BaseCase):
@@ -121,7 +117,7 @@ class ContractServiceTest(BaseCase):
         )
 
         with self.assertRaises(RegisteredPlayerLimitExceeded):
-            build_roster_service().promote_player(self.team.id, player.id, 30)
+            build_roster_service(real_scope()).promote_player(self.team.id, player.id, 30)
 
         stint = orm_models.PlayerStint.objects.get(player_id=player.id)
         self.assertEqual((stint.number, stint.promoted_year), ("120", None))
@@ -165,14 +161,14 @@ class ContractServiceTest(BaseCase):
         self._fill_the_limit(self.team)
 
         with self.assertRaises(RegisteredPlayerLimitExceeded):
-            build_roster_service().promote_player(self.team.id, player.id, 30)
+            build_roster_service(real_scope()).promote_player(self.team.id, player.id, 30)
 
     def test_promotion_keeps_the_number_worn_before(self):
         player = self.roster.register_player(
             self.team.id, "育成", 120, "内野手", contract_label=DEVELOPMENTAL, from_year=TEST_YEAR
         )
 
-        build_roster_service().promote_player(self.team.id, player.id, 30, year=2026)
+        build_roster_service(real_scope()).promote_player(self.team.id, player.id, 30, year=2026)
 
         row = orm_models.PlayerStint.objects.get(player_id=player.id)
         self.assertEqual((row.number, row.number_before_promotion), ("30", "120"))
@@ -185,12 +181,12 @@ class ContractScreenTest(BaseCase):
             self.team.id, "育成太郎", 120, "投手", contract_label=DEVELOPMENTAL, from_year=TEST_YEAR
         )
         self.registered = self.roster.register_player(self.team.id, "支配下次郎", 10, "内野手", from_year=TEST_YEAR)
-        self.edit_url = reverse("player_edit", args=[self.team.id, self.developmental.id])
+        self.edit_url = ws_url("player_edit", self.team.id, self.developmental.id)
 
     def test_registration_form_offers_both_contracts_from_the_domain(self):
         login_as_manager(self.client, self.team)
 
-        response = self.client.get(reverse("player_list", args=[self.team.id]))
+        response = self.client.get(ws_url("player_list", self.team.id))
 
         for label in ContractStatus.labels():
             self.assertContains(response, f'<option value="{label}"')
@@ -199,7 +195,7 @@ class ContractScreenTest(BaseCase):
         login_as_manager(self.client, self.team)
 
         self.client.post(
-            reverse("player_list", args=[self.team.id]),
+            ws_url("player_list", self.team.id),
             {"name": "新人育成", "number": "130", "position": "投手", "contract": DEVELOPMENTAL},
         )
 
@@ -210,7 +206,7 @@ class ContractScreenTest(BaseCase):
         login_as_manager(self.client, self.team)
 
         self.client.post(
-            reverse("player_list", args=[self.team.id]),
+            ws_url("player_list", self.team.id),
             {"name": "新人", "number": "40", "position": "投手"},
         )
 
@@ -220,7 +216,7 @@ class ContractScreenTest(BaseCase):
         login_as_manager(self.client, self.team)
 
         response = self.client.post(
-            reverse("player_list", args=[self.team.id]),
+            ws_url("player_list", self.team.id),
             {"name": "新人育成", "number": "40", "position": "投手", "contract": DEVELOPMENTAL},
             follow=True,
         )
@@ -229,9 +225,9 @@ class ContractScreenTest(BaseCase):
         self.assertFalse(orm_models.Player.objects.filter(name="新人育成").exists())
 
     def test_badge_marks_developmental_players_in_the_list_and_on_their_page(self):
-        list_page = self.client.get(reverse("player_list", args=[self.team.id]) + "?pos=pitcher")
-        detail = self.client.get(reverse("player_detail", args=[self.team.id, self.developmental.id]))
-        registered_detail = self.client.get(reverse("player_detail", args=[self.team.id, self.registered.id]))
+        list_page = self.client.get(ws_url("player_list", self.team.id) + "?pos=pitcher")
+        detail = self.client.get(ws_url("player_detail", self.team.id, self.developmental.id))
+        registered_detail = self.client.get(ws_url("player_detail", self.team.id, self.registered.id))
 
         self.assertContains(list_page, 'class="badge bg-primary ms-1">育成</span>', count=1)
         self.assertContains(detail, 'class="badge bg-primary ms-1">育成</span>')
@@ -241,7 +237,7 @@ class ContractScreenTest(BaseCase):
         login_as_manager(self.client, self.team)
 
         shown = self.client.get(self.edit_url)
-        hidden = self.client.get(reverse("player_edit", args=[self.team.id, self.registered.id]))
+        hidden = self.client.get(ws_url("player_edit", self.team.id, self.registered.id))
 
         self.assertContains(shown, "支配下登録する")
         self.assertNotContains(hidden, "支配下登録する")
@@ -424,7 +420,7 @@ class AdminContractValidationTest(BaseCase):
             self.rival.id, "育成", 120, "内野手", contract_label=DEVELOPMENTAL, from_year=TEST_YEAR
         )
         orm_models.PlayerStint.objects.filter(player_id=developmental.id).update(from_year=2020)
-        build_roster_service().promote_player(self.rival.id, developmental.id, 50, year=2025)
+        build_roster_service(real_scope()).promote_player(self.rival.id, developmental.id, 50, year=2025)
         stint = orm_models.PlayerStint.objects.get(player_id=developmental.id)
 
         response = self.client.post(
@@ -509,7 +505,7 @@ class PromotionReasonTest(BaseCase):
         player = self.roster.register_player(self.team.id, "支配下", 10, "内野手", from_year=TEST_YEAR)
 
         with self.assertRaisesMessage(InvalidContract, "育成選手ではない"):
-            build_roster_service().promote_player(self.team.id, player.id, 11)
+            build_roster_service(real_scope()).promote_player(self.team.id, player.id, 11)
 
     def test_a_player_who_left_is_told_he_is_not_on_the_team(self):
         player = self.roster.register_player(
@@ -519,4 +515,4 @@ class PromotionReasonTest(BaseCase):
         self.roster.register_player(self.team.id, "先客", 5, "内野手", from_year=TEST_YEAR)
 
         with self.assertRaisesMessage(InvalidContract, "在籍していない"):
-            build_roster_service().promote_player(self.team.id, player.id, 30)
+            build_roster_service(real_scope()).promote_player(self.team.id, player.id, 30)

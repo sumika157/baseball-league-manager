@@ -5,14 +5,12 @@ from unittest import mock
 
 from django.db import connection
 from django.test.utils import CaptureQueriesContext
-from django.urls import reverse
 
 from myapp.application.foreign_quota import ForeignQuotaExemptions
-from myapp.domain.pennant.world import WorldScope
 from myapp.infrastructure import orm_models
 from myapp.infrastructure.queries import DjangoServiceHistoryQuery
 
-from ..helpers import build_team_analysis_service
+from ..helpers import build_team_analysis_service, real_scope, ws_url
 from .test_team_analysis import AnalysisCase
 
 
@@ -45,13 +43,13 @@ class TeamFaTabTest(AnalysisCase):
             orm_models.Game.objects.filter(pk=saved.id).update(played_on=date(year, month, day))
 
     def analysis(self, **kwargs):
-        return build_team_analysis_service().get_analysis(self.team.id, year=2026, tab="fa", **kwargs)
+        return build_team_analysis_service(real_scope()).get_analysis(self.team.id, year=2026, tab="fa", **kwargs)
 
     def rows(self, **kwargs):
         return {row.name: row for row in self.analysis(**kwargs).fa_rows}
 
     def url(self):
-        return reverse("team_analysis", args=[self.team.id])
+        return ws_url("team_analysis", self.team.id)
 
     def test_nine_seasons_acquire_domestic_and_overseas(self):
         veteran = self.rows()["ベテラン"]
@@ -158,7 +156,7 @@ class TeamFaTabTest(AnalysisCase):
     def test_other_tabs_do_not_read_the_career(self):
         def count(tab):
             with CaptureQueriesContext(connection) as captured:
-                build_team_analysis_service().get_analysis(self.team.id, year=2026, tab=tab)
+                build_team_analysis_service(real_scope()).get_analysis(self.team.id, year=2026, tab=tab)
             return len(captured)
 
         self.assertGreater(count("fa"), count("depth"))
@@ -187,7 +185,11 @@ class TeamFaTabTest(AnalysisCase):
         return player_id
 
     def exemptions(self, player_ids, year):
-        return ForeignQuotaExemptions(DjangoServiceHistoryQuery(WorldScope.real())).for_year(player_ids, year)
+        return self.exemptions_reader().for_year(player_ids, year)
+
+    def exemptions_reader(self) -> ForeignQuotaExemptions:
+        """範囲を作る読み取り（ワークスペースを引く1本）を、クエリ数を数える区間の外で済ませる。"""
+        return ForeignQuotaExemptions(DjangoServiceHistoryQuery(real_scope()))
 
     def test_a_foreigner_who_acquired_domestic_fa_is_marked_exempt_from_the_next_year(self):
         self.foreigner("取得助っ人", 44, from_year=2018, seasons=range(2018, 2026))
@@ -227,9 +229,11 @@ class TeamFaTabTest(AnalysisCase):
         with mock.patch.object(DjangoServiceHistoryQuery, "load_service_history") as load:
             self.assertEqual(dict(self.exemptions([player_id], 2026).exempt_from), {})
         load.assert_not_called()
+        reader = self.exemptions_reader()
         with self.assertNumQueries(4):
-            self.exemptions([player_id], 2026)
+            reader.for_year([player_id], 2026)
 
     def test_no_foreigners_reads_nothing(self):
+        reader = self.exemptions_reader()
         with self.assertNumQueries(0):
-            self.assertEqual(dict(self.exemptions([], 2026).exempt_from), {})
+            self.assertEqual(dict(reader.for_year([], 2026).exempt_from), {})

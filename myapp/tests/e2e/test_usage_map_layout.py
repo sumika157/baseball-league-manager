@@ -4,20 +4,18 @@
 integration では確かめられないため、実ブラウザで測る（#144）。
 """
 
-from django.urls import reverse
-
 from myapp.infrastructure import orm_models
 
-from ..helpers import TEST_YEAR, build_roster_service
+from ..helpers import TEST_YEAR, build_roster_service, make_league, real_scope, ws_url
 from .base import PlaywrightTestCase
 
 
 class UsageMapLayoutTest(PlaywrightTestCase):
     def setUp(self):
         super().setUp()
-        league = orm_models.League.objects.create(name="Eリーグ")
+        league = make_league(name="Eリーグ")
         self.team = orm_models.Team.objects.create(league=league, name="ホームズ")
-        roster = build_roster_service()
+        roster = build_roster_service(real_scope())
         for number in range(1, 8):
             player = roster.register_player(
                 self.team.id, f"サルバドール・グティエレス{number}", number, "外野手", from_year=TEST_YEAR
@@ -26,7 +24,7 @@ class UsageMapLayoutTest(PlaywrightTestCase):
 
     def _open(self, width: int, color: str = "hand") -> None:
         self.page.set_viewport_size({"width": width, "height": 900})
-        url = reverse("team_analysis", args=[self.team.id])
+        url = ws_url("team_analysis", self.team.id)
         self.page.goto(self.live_server_url + f"{url}?tab=usage&color={color}")
 
     def test_boxes_do_not_overlap_on_a_wide_screen(self):

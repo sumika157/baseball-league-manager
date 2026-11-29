@@ -11,12 +11,12 @@ from django.test import TestCase
 from myapp.domain.exceptions import DraftConflict, DraftStarted, InvalidDraftAction, InvalidWorld, TeamNotFound
 from myapp.domain.pennant.draft_meeting import DraftAction, DraftActionKind, DraftSlot
 from myapp.domain.pennant.draft_record import DraftRecord
-from myapp.domain.pennant.world import WorldScope
 from myapp.domain.value_objects import Position
 from myapp.infrastructure import orm_models
 from myapp.infrastructure.queries import DjangoPlayerNameQuery
-from myapp.infrastructure.repositories import DjangoDraftRepository, DjangoTeamRepository, DjangoWorldRepository
+from myapp.infrastructure.repositories import DjangoDraftRepository, DjangoTeamRepository
 
+from ..helpers import make_pennant_world, real_scope, world_ledger, world_scope
 from .world_case import WorldCase
 
 YEAR = 2027
@@ -24,7 +24,7 @@ YEAR = 2027
 
 def make_world(name: str) -> tuple[int, list[int]]:
     """世界ひとつ（リーグ1・球団2）。世界の id と球団の id を返す。"""
-    world = orm_models.PennantWorld.objects.create(name=name, seed=7, start_year=2026)
+    world = make_pennant_world(name, seed=7, start_year=2026)
     league = orm_models.League.objects.create(name=f"{name}リーグ", world=world)
     teams = [orm_models.Team.objects.create(league=league, name=f"{name}球団{i}") for i in (1, 2)]
     return world.id, [team.id for team in teams]
@@ -63,7 +63,7 @@ class DraftRepositoryTest(TestCase):
         cls.other_id, cls.other_team_ids = make_world("乙")
 
     def repository(self, world_id: int | None = None) -> DjangoDraftRepository:
-        return DjangoDraftRepository(WorldScope.pennant(self.world_id if world_id is None else world_id))
+        return DjangoDraftRepository(world_scope(self.world_id if world_id is None else world_id))
 
     def actions(self) -> list[DraftAction]:
         first, second = self.team_ids
@@ -148,7 +148,7 @@ class DraftRepositoryTest(TestCase):
             self.repository(self.other_id).start(record(self.team_ids))
 
     def test_the_real_data_has_no_meeting(self):
-        real = DjangoDraftRepository(WorldScope.real())
+        real = DjangoDraftRepository(real_scope())
         self.repository().start(record(self.team_ids))
         self.assertIsNone(real.find(YEAR))
         self.assertIsNone(real.last_seq(YEAR))
@@ -169,7 +169,7 @@ class DraftRepositoryTest(TestCase):
         other = DraftRecord(year=YEAR, signature="x", slots=(slot(self.other_team_ids[0]),), actions=())
         self.repository(self.other_id).start(other)
 
-        DjangoWorldRepository().delete(self.world_id)
+        world_ledger().delete(self.world_id)
 
         self.assertEqual(list(orm_models.PennantDraft.objects.values_list("world_id", flat=True)), [self.other_id])
         self.assertEqual(orm_models.PennantDraftSlot.objects.count(), 1)
@@ -186,5 +186,5 @@ class PlayerNameQueryTest(WorldCase):
 
         self.assertTrue(names)
         self.assertEqual(names, expected)
-        real = DjangoPlayerNameQuery(WorldScope.real()).names()
+        real = DjangoPlayerNameQuery(real_scope()).names()
         self.assertFalse(names & real, "世界の選手の名前は目印つきで、実データと重ならない")

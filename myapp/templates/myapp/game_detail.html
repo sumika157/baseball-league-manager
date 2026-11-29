@@ -6,7 +6,7 @@
 {% block content %}
 <nav aria-label="breadcrumb">
   <ol class="breadcrumb">
-    {% if world %}{% include 'pennant/_crumbs.html' %}{% else %}<li class="breadcrumb-item"><a href="{% url 'dashboard' %}">ダッシュボード</a></li>{% endif %}
+    {% if world %}{% include 'pennant/_crumbs.html' %}{% else %}<li class="breadcrumb-item"><a href="{% workspace_url 'dashboard' %}">{{ workspace.name }}</a></li>{% endif %}
     <li class="breadcrumb-item"><a href="{% scoped_url 'game_list' %}">試合</a></li>
     <li class="breadcrumb-item active">{{ detail.game.played_on|date:"Y/m/d" }}</li>
   </ol>
@@ -24,14 +24,14 @@
   {% if world and detail.is_postseason %}
     <p class="page-subtitle" data-testid="game-stage">
       <span class="badge bg-secondary">ポストシーズン</span>
-      <a href="{% url 'pennant_postseason_by_year' world.world_id detail.game.year %}" class="ms-2">{{ detail.game.year }}年の勝ち上がりを見る</a>
+      <a href="{% workspace_url 'pennant_postseason_by_year' world.world_id detail.game.year %}" class="ms-2">{{ detail.game.year }}年の勝ち上がりを見る</a>
     </p>
   {% endif %}
   {% if detail.header_items %}
     <p class="page-subtitle tabular-nums" data-testid="game-day-items">{{ detail.header_items|join:" ◇ " }}</p>
   {% endif %}
   {% if can_edit %}
-    <a href="{% url 'game_edit' detail.game.id %}" class="btn btn-secondary mt-2">記録を編集</a>
+    <a href="{% workspace_url 'game_edit' detail.game.id %}" class="btn btn-secondary mt-2">記録を編集</a>
   {% endif %}
 </div>
 

@@ -1,7 +1,7 @@
 """リーグ・順位・タイトル・成績・チーム一覧の参照のユースケース。
 
 読むだけで、書き込みはしない（ロスターの更新は `RosterService`、球団と選手の画面の参照は `TeamViewService`、
-試合の参照は `GameViewService`、管理画面の概況は `AdminOverviewService`）。
+試合の参照は `GameViewService`。管理画面の概況は `admin.py` の `operator_overview`）。
 指標の計算や並べ替えといった業務ルールはドメイン層にあり、ここには無い。
 """
 

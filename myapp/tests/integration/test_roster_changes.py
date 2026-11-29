@@ -3,7 +3,6 @@
 from unittest import mock
 
 from django.contrib.auth.models import User
-from django.urls import reverse
 
 from myapp.application.dto import LineupSlot
 from myapp.application.foreign_quota import ForeignQuotaExemptions
@@ -11,7 +10,6 @@ from myapp.domain.exceptions import (
     DuplicateJerseyNumber,
     ForeignPlayerQuotaExceeded,
 )
-from myapp.domain.pennant.world import WorldScope
 from myapp.domain.value_objects import (
     BattingLine,
     FieldingPosition,
@@ -28,8 +26,10 @@ from ..helpers import (
     give_batting,
     login_as_manager,
     play_game,
+    real_scope,
     register_lineup,
     to_plate_appearances,
+    ws_url,
 )
 from .base import BaseCase
 
@@ -119,7 +119,7 @@ class TransferTest(BaseCase):
             year=2026,
         )
 
-        team = DjangoTeamRepository(WorldScope.real()).find_by_id(self.rival.id)
+        team = DjangoTeamRepository(real_scope()).find_by_id(self.rival.id)
         career = team.find_player(self.player.id).career
 
         self.assertEqual([s.team_name for s in career], ["相手チーム", "テストチーム"])
@@ -200,7 +200,7 @@ class ForeignPlayerQuotaTest(BaseCase):
             home_pitchers = {1: self.roster.register_player(self.team.id, "投手", 91, "投手", from_year=TEST_YEAR).id}
         away_pitcher = self.roster.register_player(self.rival.id, "ビジター投手", 92, "投手", from_year=TEST_YEAR)
 
-        return build_recording_service().record_scorebook(
+        return build_recording_service(real_scope()).record_scorebook(
             game.id,
             year=2026,
             played_on=game.played_on,
@@ -385,24 +385,24 @@ class CaptaincyApplicationTest(BaseCase):
     def test_appoint_and_remove_round_trip_through_the_database(self):
         self.roster.appoint_captain(self.team.id, self.player.id, 2026)
 
-        team = DjangoTeamRepository(WorldScope.real()).find_by_id(self.team.id)
+        team = DjangoTeamRepository(real_scope()).find_by_id(self.team.id)
         self.assertEqual(team.current_captain.id, self.player.id)
 
         self.roster.remove_captain(self.team.id, self.player.id, 2027)
 
-        team = DjangoTeamRepository(WorldScope.real()).find_by_id(self.team.id)
+        team = DjangoTeamRepository(real_scope()).find_by_id(self.team.id)
         self.assertIsNone(team.current_captain)
 
     def test_player_edit_appoints_a_captain(self):
         login_as_manager(self.client, self.team, username="u")
 
         response = self.client.post(
-            reverse("player_edit", args=[self.team.id, self.player.id]),
+            ws_url("player_edit", self.team.id, self.player.id),
             {"appoint_captain": "1"},
         )
 
-        self.assertRedirects(response, reverse("player_edit", args=[self.team.id, self.player.id]))
-        team = DjangoTeamRepository(WorldScope.real()).find_by_id(self.team.id)
+        self.assertRedirects(response, ws_url("player_edit", self.team.id, self.player.id))
+        team = DjangoTeamRepository(real_scope()).find_by_id(self.team.id)
         self.assertEqual(team.current_captain.id, self.player.id)
 
     def test_player_edit_shows_duplicate_captain_error(self):
@@ -411,11 +411,11 @@ class CaptaincyApplicationTest(BaseCase):
         login_as_manager(self.client, self.team, username="u")
 
         response = self.client.post(
-            reverse("player_edit", args=[self.team.id, self.player.id]),
+            ws_url("player_edit", self.team.id, self.player.id),
             {"appoint_captain": "1"},
             follow=True,
         )
 
         self.assertContains(response, "には既に主将")
-        team = DjangoTeamRepository(WorldScope.real()).find_by_id(self.team.id)
+        team = DjangoTeamRepository(real_scope()).find_by_id(self.team.id)
         self.assertEqual(team.current_captain.id, other.id)

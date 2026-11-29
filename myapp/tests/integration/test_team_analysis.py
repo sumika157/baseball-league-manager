@@ -5,21 +5,20 @@ import re
 from datetime import date
 
 from django.conf import settings
+from django.contrib.auth.models import User
 from django.db import connection
 from django.test import TestCase
 from django.test.utils import CaptureQueriesContext
-from django.urls import reverse
 
 from myapp.application.team_analysis import USAGE_AREAS
 from myapp.domain.entities import Game
-from myapp.domain.pennant.world import WorldScope
 from myapp.domain.services import NEUTRAL_CATEGORY, ColorAxis, color_categories, usage_map_positions
 from myapp.domain.services.roster_analysis import MAX_PLAYERS_IN_BOX
 from myapp.domain.value_objects import BattingLine, FieldingPosition, GameStage, PitchingLine, Season
 from myapp.infrastructure import orm_models
 from myapp.infrastructure.repositories import DjangoGameRepository
 
-from ..helpers import TEST_YEAR, build_team_analysis_service
+from ..helpers import TEST_YEAR, build_team_analysis_service, make_league, real_scope, ws_url
 from .base import BaseCase
 
 
@@ -60,7 +59,7 @@ class AnalysisCase(BaseCase):
             game.record_pitching(
                 player_id, PitchingLine(), team_id=home.id if on_home else away.id, appearance_order=order
             )
-        return DjangoGameRepository(WorldScope.real()).save(game)
+        return DjangoGameRepository(real_scope()).save(game)
 
     @staticmethod
     def names(table):
@@ -92,10 +91,10 @@ class TeamAnalysisPageTest(AnalysisCase):
         )
 
     def analysis(self, **kwargs):
-        return build_team_analysis_service().get_analysis(self.team.id, **kwargs)
+        return build_team_analysis_service(real_scope()).get_analysis(self.team.id, **kwargs)
 
     def url(self, team=None):
-        return reverse("team_analysis", args=[(team or self.team).id])
+        return ws_url("team_analysis", (team or self.team).id)
 
     def test_anonymous_can_view_without_any_write_controls(self):
         response = self.client.get(self.url())
@@ -105,10 +104,13 @@ class TeamAnalysisPageTest(AnalysisCase):
         self.assertContains(response, "左腕エース")
 
     def test_post_is_not_allowed(self):
+        # 未ログインの POST はビューの手前（workspace_view）でログインへ。405 はログインした人で確かめる
+        self.assertEqual(self.client.post(self.url()).status_code, 302)
+        self.client.force_login(User.objects.create_user("poster", password="x"))
         self.assertEqual(self.client.post(self.url()).status_code, 405)
 
     def test_unknown_team_is_404(self):
-        self.assertEqual(self.client.get(reverse("team_analysis", args=[99999])).status_code, 404)
+        self.assertEqual(self.client.get(ws_url("team_analysis", 99999)).status_code, 404)
 
     def test_left_handed_starter_lands_in_starter_by_left_cell(self):
         analysis = self.analysis(year=2026)
@@ -184,44 +186,45 @@ class TeamAnalysisPageTest(AnalysisCase):
             )
             self.game(self.team, self.rival, day=number % 28 + 1, pitching=[(player_id, 2)])
         self.assertEqual(count(), before)
-        self.assertLessEqual(before, 6)
+        # 7本目は今の URL のワークスペースを解決する一時関数（W1b。W2 で URL の key の解決に替わる）
+        self.assertLessEqual(before, 7)
 
 
 class AnalysisIndexTest(AnalysisCase):
     def test_redirects_to_first_team(self):
-        first = build_team_analysis_service().first_team_id()
-        response = self.client.get(reverse("analysis_index"))
-        self.assertRedirects(response, reverse("team_analysis", args=[first]), fetch_redirect_response=False)
+        first = build_team_analysis_service(real_scope()).first_team_id()
+        response = self.client.get(ws_url("analysis_index"))
+        self.assertRedirects(response, ws_url("team_analysis", first), fetch_redirect_response=False)
 
     def test_team_and_year_choice_is_carried_over(self):
-        response = self.client.get(reverse("analysis_index"), {"team": self.rival.id, "year": "2025"})
+        response = self.client.get(ws_url("analysis_index"), {"team": self.rival.id, "year": "2025"})
         self.assertEqual(response.status_code, 302)
-        self.assertEqual(response["Location"], f"{reverse('team_analysis', args=[self.rival.id])}?year=2025")
+        self.assertEqual(response["Location"], f"{ws_url('team_analysis', self.rival.id)}?year=2025")
 
     def test_unknown_team_choice_falls_back_to_first_team(self):
-        first = build_team_analysis_service().first_team_id()
-        response = self.client.get(reverse("analysis_index"), {"team": "99999"})
-        self.assertEqual(response["Location"], reverse("team_analysis", args=[first]))
+        first = build_team_analysis_service(real_scope()).first_team_id()
+        response = self.client.get(ws_url("analysis_index"), {"team": "99999"})
+        self.assertEqual(response["Location"], ws_url("team_analysis", first))
 
     def test_no_teams_shows_a_notice(self):
         orm_models.Team.objects.all().delete()
-        response = self.client.get(reverse("analysis_index"))
+        response = self.client.get(ws_url("analysis_index"))
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, "チームがまだ登録されていない")
 
 
 class AnalysisLinksTest(TestCase):
     def setUp(self):
-        league = orm_models.League.objects.create(name="リーグ")
+        league = make_league(name="リーグ")
         self.team = orm_models.Team.objects.create(league=league, name="チーム")
 
     def test_header_links_to_analysis_index(self):
-        response = self.client.get(reverse("dashboard"))
-        self.assertContains(response, f'href="{reverse("analysis_index")}"')
+        response = self.client.get(ws_url("dashboard"))
+        self.assertContains(response, f'href="{ws_url("analysis_index")}"')
 
     def test_team_page_links_to_its_analysis(self):
-        response = self.client.get(reverse("player_list", args=[self.team.id]))
-        self.assertContains(response, f'href="{reverse("team_analysis", args=[self.team.id])}"')
+        response = self.client.get(ws_url("player_list", self.team.id))
+        self.assertContains(response, f'href="{ws_url("team_analysis", self.team.id)}"')
 
 
 class TeamUsageMapTest(AnalysisCase):
@@ -255,14 +258,16 @@ class TeamUsageMapTest(AnalysisCase):
         )
 
     def boxes(self, **kwargs):
-        analysis = build_team_analysis_service().get_analysis(self.team.id, year=2026, tab="usage", **kwargs)
+        analysis = build_team_analysis_service(real_scope()).get_analysis(
+            self.team.id, year=2026, tab="usage", **kwargs
+        )
         return {box.label: box for box in analysis.usage_boxes}
 
     def triples(self, box):
         return [(p.name, p.starts, p.games) for p in box.players]
 
     def test_tab_is_shown_and_listed(self):
-        response = self.client.get(reverse("team_analysis", args=[self.team.id]), {"tab": "usage"})
+        response = self.client.get(ws_url("team_analysis", self.team.id), {"tab": "usage"})
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.context["analysis"].tab, "usage")
         self.assertEqual([t.key for t in response.context["analysis"].tabs], ["depth", "usage", "fa", "stats"])
@@ -270,7 +275,7 @@ class TeamUsageMapTest(AnalysisCase):
         self.assertContains(response, "usage-box-short")
 
     def test_boxes_follow_the_domain_positions(self):
-        analysis = build_team_analysis_service().get_analysis(self.team.id, year=2026, tab="usage")
+        analysis = build_team_analysis_service(real_scope()).get_analysis(self.team.id, year=2026, tab="usage")
         self.assertEqual(
             [box.label for box in analysis.usage_boxes],
             [position.label for position in usage_map_positions()],
@@ -320,7 +325,7 @@ class TeamUsageMapTest(AnalysisCase):
     def test_query_count_does_not_grow_with_roster(self):
         def count():
             with CaptureQueriesContext(connection) as captured:
-                build_team_analysis_service().get_analysis(self.team.id, year=2026, tab="usage")
+                build_team_analysis_service(real_scope()).get_analysis(self.team.id, year=2026, tab="usage")
             return len(captured)
 
         before = count()
@@ -350,7 +355,7 @@ class TeamMovesTest(AnalysisCase):
         return self.player(team, name, number, position, from_year=from_year, to_year=to_year)
 
     def analysis(self, team=None, year=2026):
-        return build_team_analysis_service().get_analysis((team or self.team).id, year=year)
+        return build_team_analysis_service(real_scope()).get_analysis((team or self.team).id, year=year)
 
     @staticmethod
     def summary(rows):
@@ -403,10 +408,10 @@ class TeamMovesTest(AnalysisCase):
 
     def test_page_shows_both_tables_with_player_links_and_empty_messages(self):
         new = self.move(self.team, "新人", 50, 2026)
-        url = reverse("team_analysis", args=[self.team.id])
+        url = ws_url("team_analysis", self.team.id)
         response = self.client.get(url, {"year": 2026})
         self.assertContains(response, "新入団")
-        self.assertContains(response, reverse("player_detail", args=[self.team.id, new]))
+        self.assertContains(response, ws_url("player_detail", self.team.id, new))
         self.assertContains(response, "この年の退団はありません。")
         self.assertNotContains(response, "この年の加入はありません。")
         self.assertContains(self.client.get(url, {"year": 2025}), "この年の加入はありません。")
@@ -446,7 +451,7 @@ class TeamColorTest(AnalysisCase):
         )
 
     def analysis(self, color=None, tab=None):
-        return build_team_analysis_service().get_analysis(self.team.id, year=2026, tab=tab, color=color)
+        return build_team_analysis_service(real_scope()).get_analysis(self.team.id, year=2026, tab=tab, color=color)
 
     def usage_tones(self, analysis):
         return {p.name: p.tone.key for box in analysis.usage_boxes for p in box.players}
@@ -513,19 +518,19 @@ class TeamColorTest(AnalysisCase):
         self.assertEqual(set(natural.values()), {"neutral"})
 
     def test_page_carries_the_axis_to_year_tab_team_links(self):
-        response = self.client.get(reverse("team_analysis", args=[self.team.id]), {"year": 2026, "color": "natural"})
+        response = self.client.get(ws_url("team_analysis", self.team.id), {"year": 2026, "color": "natural"})
         self.assertContains(response, 'name="color" value="natural"')
         self.assertContains(response, "tab=usage&amp;color=natural")
         self.assertContains(response, "year=2026&amp;tab=depth&amp;color=natural")
         self.assertContains(response, "player-tone-natural-yes")
 
     def test_invalid_color_page_uses_hand_in_links(self):
-        response = self.client.get(reverse("team_analysis", args=[self.team.id]), {"color": "x"})
+        response = self.client.get(ws_url("team_analysis", self.team.id), {"color": "x"})
         self.assertContains(response, 'name="color" value="hand"')
 
     def test_analysis_index_redirect_keeps_color(self):
-        response = self.client.get(reverse("analysis_index"), {"team": self.team.id, "color": "natural"})
-        self.assertEqual(response["Location"], f"{reverse('team_analysis', args=[self.team.id])}?color=natural")
+        response = self.client.get(ws_url("analysis_index"), {"team": self.team.id, "color": "natural"})
+        self.assertEqual(response["Location"], f"{ws_url('team_analysis', self.team.id)}?color=natural")
 
     def test_query_count_does_not_depend_on_the_axis(self):
         def count(color):

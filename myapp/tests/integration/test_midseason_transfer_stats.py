@@ -9,13 +9,12 @@
 
 from datetime import date
 
-from myapp.domain.pennant.world import WorldScope
 from myapp.domain.value_objects import BattingLine, InningsPitched, PitchingLine
 from myapp.infrastructure import orm_models
 from myapp.infrastructure.queries import DjangoPennantActivityQuery, DjangoPlayerStatsQuery
 from myapp.infrastructure.repositories import DjangoGameRepository
 
-from ..helpers import TEST_YEAR, play_game
+from ..helpers import TEST_YEAR, play_game, real_scope
 from .base import BaseCase
 
 
@@ -103,7 +102,7 @@ class MidseasonTransferStatsTest(BaseCase):
         """リーグの成績は年の終わりの球団（B）の1行に、年の合計（11打数7安打）。"""
         rows = [
             row
-            for row in DjangoPlayerStatsQuery(WorldScope.real()).list_season(self.league.id, TEST_YEAR)
+            for row in DjangoPlayerStatsQuery(real_scope()).list_season(self.league.id, TEST_YEAR)
             if row.player_id == self.batter
         ]
 
@@ -134,7 +133,7 @@ class MidseasonTransferStatsTest(BaseCase):
 
     def test_period_pitching_counts_only_the_games_for_that_club(self):
         """GM ホームの期間の投手成績は、移る前の球団での勝ちを含まない（今の所属で引いていた）。"""
-        activity = DjangoPennantActivityQuery(WorldScope.real())
+        activity = DjangoPennantActivityQuery(real_scope())
         season = {"after": date(TEST_YEAR, 3, 31), "through": date(TEST_YEAR, 12, 31)}
 
         on_b = [row for row in activity.pitching_between(self.b.id, **season) if row.player_id == self.pitcher]
@@ -153,7 +152,7 @@ class MidseasonTransferStatsTest(BaseCase):
 
     def test_repository_round_trips_the_side_of_pitching_lines(self):
         """投球の明細のチームは保存して読み戻せる（集計はこの列で球団を分ける）。"""
-        game = DjangoGameRepository(WorldScope.real()).find_by_id(self.a_vs_b.id)
+        game = DjangoGameRepository(real_scope()).find_by_id(self.a_vs_b.id)
 
         self.assertEqual([(outing.player_id, outing.team_id) for outing in game.pitching], [(self.pitcher, self.a.id)])
         self.assertEqual(

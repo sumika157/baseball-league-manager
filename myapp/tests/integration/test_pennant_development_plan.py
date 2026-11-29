@@ -14,17 +14,16 @@
 from unittest import mock
 
 from django.contrib.messages import get_messages
-from django.urls import reverse
 
 from myapp.domain.exceptions import AlreadyClosed, InvalidWorld, PlayerNotFound, TeamNotFound
 from myapp.domain.pennant.development import DevelopmentDecision, DevelopmentPlan
-from myapp.domain.pennant.world import WorldScope
 from myapp.domain.value_objects import ContractStatus, DepartureRoute
 from myapp.infrastructure import orm_models
 from myapp.infrastructure.repositories import DjangoDevelopmentPlanRepository
 from myapp.presentation.club_input import REOPEN
 from myapp.presentation.views import build_pennant_offseason_service, build_pennant_world_service
 
+from ..helpers import default_workspace, real_scope, world_scope, ws_url
 from .test_pennant_advance import YEAR
 from .test_pennant_midseason import add_development, managed_team_id
 from .test_pennant_offseason_screens import DECIDE_RELEASES, DECIDE_RETIREMENTS, IS_FINAL_SEASON, ScreenCase
@@ -51,11 +50,11 @@ class DevelopmentPlanCase(ScreenCase):
         return managed_team_id(self.world_a)
 
     def club_url(self, tab: str | None = "development", world_id=None) -> str:
-        url = reverse("pennant_club", args=[self.world_a if world_id is None else world_id])
+        url = ws_url("pennant_club", self.world_a if world_id is None else world_id)
         return url if tab is None else f"{url}?tab={tab}"
 
     def repository(self, world_id=None) -> DjangoDevelopmentPlanRepository:
-        return DjangoDevelopmentPlanRepository(WorldScope.pennant(self.world_a if world_id is None else world_id))
+        return DjangoDevelopmentPlanRepository(world_scope(self.world_a if world_id is None else world_id))
 
     def plan(self) -> DevelopmentPlan | None:
         return self.repository().find_by_team(self.team_id())
@@ -77,7 +76,7 @@ class DevelopmentPlanCase(ScreenCase):
 
     def close(self):
         with mock.patch(DECIDE_RETIREMENTS, return_value=()), mock.patch(DECIDE_RELEASES, return_value=()):
-            return build_pennant_offseason_service(self.world_a).close_season(expected_year=YEAR)
+            return build_pennant_offseason_service(world_scope(self.world_a)).close_season(expected_year=YEAR)
 
 
 class DevelopmentPlanTabTest(DevelopmentPlanCase):
@@ -95,6 +94,17 @@ class DevelopmentPlanTabTest(DevelopmentPlanCase):
         content = self.client.get(self.club_url()).content.decode()
         self.assertIn("手動で選ぶ", content)
         self.assertIn(f'name="expected_year" value="{YEAR}"', content)
+
+    def test_a_creator_who_lost_the_edit_right_only_reads(self):
+        """育成の指名も世界の書き込み: 作成者で今もワークスペースの全体の編集権を持つ人だけ（W4 の決定1）。"""
+        orm_models.WorkspaceEditor.objects.filter(workspace=default_workspace(), user=self.owner).delete()
+        self.client.force_login(self.owner)
+
+        content = self.client.get(self.club_url()).content.decode()
+        self.assertEqual(content.count('data-testid="development-plan-row"'), 2, "表は読める")
+        self.assertNotIn("手動で選ぶ", content)
+        self.assertEqual(self.post("manual").status_code, 403)
+        self.assertFalse(orm_models.PennantDevelopmentPlan.objects.exists(), "何も書かない")
 
     def test_other_tabs_link_to_the_development_tab(self):
         self.assertIn("?tab=development", self.client.get(self.club_url(tab="active")).content.decode())
@@ -247,7 +257,7 @@ class CloseWithManualDevelopmentTest(DevelopmentPlanCase):
 
     def test_the_close_card_shows_auto_or_manual_with_the_counts(self):
         """締めるカードに「育成: 自動／手動（昇格 N人・自由契約 N人）」の1行。締める操作はボタン1つのまま。"""
-        service = build_pennant_offseason_service(self.world_a)
+        service = build_pennant_offseason_service(world_scope(self.world_a))
         option = service.close_option()
         self.assertEqual((option.development_promote_count, option.development_release_count), (None, None))
         self.client.force_login(self.owner)
@@ -262,7 +272,7 @@ class CloseWithManualDevelopmentTest(DevelopmentPlanCase):
 
     def test_a_plan_saved_during_the_calculation_stops_the_close(self):
         """外で計算している間に GM が育成の指名を変えたら、古い計算を書かずに断る（状態の目印に指名が入る）。"""
-        service = build_pennant_offseason_service(self.world_a)
+        service = build_pennant_offseason_service(world_scope(self.world_a))
         original = service._prepare
 
         def prepare_then_save(world, year):
@@ -302,7 +312,7 @@ class DevelopmentPlanRepositoryTest(DevelopmentPlanCase):
     def test_the_real_data_and_other_worlds_cannot_be_written(self):
         plan = DevelopmentPlan(self.team_id(), YEAR, {})
         with self.assertRaises(InvalidWorld):
-            DjangoDevelopmentPlanRepository(WorldScope.real()).save(plan)
+            DjangoDevelopmentPlanRepository(real_scope()).save(plan)
         with self.assertRaises(TeamNotFound):
             self.repository(self.world_b).save(plan)
         with self.assertRaises(TeamNotFound):
@@ -316,7 +326,7 @@ class DevelopmentPlanRepositoryTest(DevelopmentPlanCase):
     def test_deleting_the_world_deletes_the_plan(self):
         self.save_plan({self.rookie: PROMOTE, self.veteran: RESIGN})
 
-        build_pennant_world_service().delete_world(self.world_a)
+        build_pennant_world_service(real_scope()).delete_world(self.world_a)
 
         self.assertFalse(orm_models.PennantDevelopmentPlan.objects.exists())
         self.assertFalse(orm_models.PennantDevelopmentPlanEntry.objects.exists())

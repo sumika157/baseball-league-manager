@@ -106,6 +106,8 @@ TEMPLATES = [
                 "django.template.context_processors.request",
                 "django.contrib.auth.context_processors.auth",
                 "django.contrib.messages.context_processors.messages",
+                # 今の要求のワークスペース（`workspace_view` が解決したもの。外の画面では None）
+                "myapp.presentation.context_processors.workspace",
             ],
         },
     },
@@ -191,7 +193,7 @@ if PRODUCTION_STATIC:
 if env_bool("DJANGO_BEHIND_PROXY"):
     SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
 CSRF_TRUSTED_ORIGINS = env_list("DJANGO_CSRF_TRUSTED_ORIGINS")  # 例: https://example.com
-# CSRF の検査に落ちたときの画面。/api/ には日本語の JSON、それ以外は 403.html を返す
+# CSRF の検査に落ちたときの画面。保存 API（URL 名が `api_` で始まる）には日本語の JSON、それ以外は 403.html を返す
 CSRF_FAILURE_VIEW = "myapp.presentation.csrf.csrf_failure"
 SECURE_SSL_REDIRECT = env_bool("DJANGO_SSL_REDIRECT")
 SESSION_COOKIE_SECURE = env_bool("DJANGO_SECURE_COOKIES")
@@ -234,7 +236,8 @@ if env_bool("DJANGO_LOG_TO_STDOUT"):
 
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
-LOGIN_REDIRECT_URL = "dashboard"
+# ログインの後はワークスペースの外のトップ（自分のワークスペースの一覧）。`next` があればそちらへ戻る
+LOGIN_REDIRECT_URL = "home"
 LOGOUT_REDIRECT_URL = "login"
 
 MESSAGE_TAGS = {
@@ -244,3 +247,14 @@ MESSAGE_TAGS = {
     messages.WARNING: "warning",
     messages.ERROR: "danger",  # これで error が danger（赤色）になります
 }
+
+# 見本のワークスペースの key（`/` で、ログインしていない人に見せるリンクの先）。空なら出さない。
+# key のワークスペースが無い・非公開のときも出さない（推し量らない。W2 T4。#78）
+SAMPLE_WORKSPACE_KEY = os.environ.get("SAMPLE_WORKSPACE_KEY", "").strip()
+
+# 1人が持てるワークスペースの数（作成の画面の上限。W4。#80）。管理画面からは上限を超えて作れる（運営者の道具）
+WORKSPACE_MAX_OWNED = int(os.environ.get("WORKSPACE_MAX_OWNED") or 3)
+# 1つのワークスペースに作れるペナントの世界の数と、世界の見込みの試合数（10シーズンぶんの公式戦）の合計の上限
+# （世界の作成の画面の上限。W6。#82）。管理コマンド `pennant_create` は上限を見ない（運営者の道具）
+PENNANT_MAX_WORLDS = int(os.environ.get("PENNANT_MAX_WORLDS") or 5)
+PENNANT_MAX_GAMES = int(os.environ.get("PENNANT_MAX_GAMES") or 40000)

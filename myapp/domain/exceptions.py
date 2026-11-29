@@ -61,6 +61,29 @@ class InvalidWorld(DomainError):
     """世界として成立しない内容（名前が空、シードが範囲外など）。"""
 
 
+class InvalidWorkspace(DomainError):
+    """ワークスペースとして成立しない内容（名前が空、key の形が違うなど）。"""
+
+
+class WorkspaceNotFound(DomainError):
+    """ワークスペースが無い（書き込み先を決められない）。"""
+
+
+class WorkspaceLimitReached(DomainError):
+    """上限に達している（1人が持てるワークスペースの数・ワークスペースの世界の数と試合の枠。`WorkspaceQuota`）。"""
+
+
+class InvalidInvitation(DomainError):
+    """招待が使えない（無い・期限切れ・使用済み・既にメンバー）、または招待として成立しない内容。
+
+    無い・期限切れ・使用済みは同じ文言にする（`workspace.INVITATION_UNAVAILABLE`。どれかを推し量らせない）。
+    """
+
+
+class MemberNotFound(DomainError):
+    """ワークスペースのメンバー（編集者・チーム担当）ではない利用者を、役割の変更・除名の対象にした。"""
+
+
 class InvalidProfile(DomainError):
     """プロフィールの値が不正（現実的でない身長など）。"""
 
@@ -75,6 +98,10 @@ class InvalidStint(DomainError):
 
 class TeamNotFound(DomainError):
     """指定されたチームが存在しない。"""
+
+
+class StadiumNotFound(DomainError):
+    """指定された球場が範囲（ワークスペース）に存在しない。ほかのワークスペースの球場も、ここでは「無い」。"""
 
 
 class PlayerNotFound(DomainError):
@@ -264,3 +291,29 @@ class InvalidFreeAgentDeclaration(DomainError):
 
 class RegisteredPlayerLimitExceeded(DomainError):
     """支配下選手の人数が上限を超えている。"""
+
+
+class InvalidName(DomainError):
+    """リーグ・チーム・球場の名前として許されない（空・長すぎる）。"""
+
+
+class DuplicateName(DomainError):
+    """同じ範囲（ワークスペースの実データ・ペナントの世界）に同じ名前のリーグ・チーム・球場がある。"""
+
+
+class NotDeletable(DomainError):
+    """消せない状態のリーグ・チーム・球場を消そうとした。
+
+    理由の文言は domain の `setup.league_deletion_blocker` などが出典。
+    """
+
+
+class LeagueChangeLocked(DomainError):
+    """チームの所属リーグを変えられない（試合がある）。理由の文言は domain の `setup.league_change_blocker` が出典。"""
+
+
+class InvalidOrder(DomainError):
+    """並べ替えの内容が今の行の集まりと合わない（欠け・余り・重複・範囲の外の id）。
+
+    文言は domain の `setup.ORDER_MISMATCH` が出典。
+    """

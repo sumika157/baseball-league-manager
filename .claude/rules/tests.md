@@ -9,7 +9,7 @@ paths:
 - `tests/integration/` は画面の動作・リポジトリの往復・フォーム検証・テンプレート検査・保存 API。
 - `tests/e2e/`（Playwright + `StaticLiveServerTestCase`）は**実ブラウザでしか確認できないものだけ**。主要導線のスモークと、JS・CSS が絡んで integration では検証できないもの。業務ルールや画面のロジックを E2E に寄せない（遅く壊れやすい）。
 - **ディレクトリの中は対象ごとのファイルに分ける。** 既存の大きいファイルに足し続けない（`test_integration.py` が 3,975行・47クラスまで膨らんで16ファイルに分割した前例がある）。目安として1ファイル600行を超えたら分ける。
-- 結合テストの共通の土台は `tests/integration/base.py` の `BaseCase`（リーグ・球場・チーム2つ・組み立て済みのサービス）。テスト専用のサービス組み立てを作らず、`tests/helpers.py` が再輸出する `build_*()`（画面と同じ組み立て口）を使う。`BaseCase` は `self.league_view`（`build_league_view_service()`。ダッシュボード・順位・リーグ・タイトル・成績・チーム一覧）・`self.team_view`（`build_team_view_service()`。選手の一覧・個人ページ）・`self.game_view`・`self.roster` を持つ。
+- 結合テストの共通の土台は `tests/integration/base.py` の `BaseCase`（リーグ・球場・チーム2つ・組み立て済みのサービス）。テスト専用のサービス組み立てを作らず、`tests/helpers.py` が再輸出する組み立て口に範囲を渡して使う（`build_league_view_service(real_scope())`・`build_league_view_service(world_scope(world_id))`。範囲を直接作らない）。`BaseCase` は実データの範囲で組み立てた `self.league_view`（`build_league_view_service`。ダッシュボード・順位・リーグ・タイトル・成績・チーム一覧）・`self.team_view`（`build_team_view_service`。選手の一覧・個人ページ）・`self.game_view`・`self.roster` を持つ。
 - 成績を持たせたい場合は `tests/helpers.py` の `play_game` / `give_batting` / `give_pitching` で試合を作る（成績は試合から集計されるため、選手に直接持たせられない）。
 - **選手の登録には年を渡す（`from_year=TEST_YEAR`）。** 登録の年の既定は現実の今日の年で、試合の年（`helpers.TEST_YEAR`）は固定なので、
   渡さないと年が明けたとたんに「加入より前の年の試合」になって落ちる（#341 で 2027年として流して57件落ちた）。

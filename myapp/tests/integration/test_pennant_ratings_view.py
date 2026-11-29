@@ -9,17 +9,16 @@ from datetime import date
 
 from django.db import connection
 from django.test.utils import CaptureQueriesContext
-from django.urls import reverse
 
 from myapp.domain.pennant.outlook import PEAK_AGE, outlook_grade, roster_projection
 from myapp.domain.pennant.schedule import Fixture
-from myapp.domain.pennant.world import WorldScope
 from myapp.domain.value_objects import Position
 from myapp.infrastructure import orm_models
 from myapp.infrastructure.queries import DjangoClubTenureQuery
 from myapp.infrastructure.repositories import DjangoFixtureRepository, DjangoRatingsRepository
 from myapp.presentation.views import build_club_service, build_pennant_ratings_service, build_pennant_world_service
 
+from ..helpers import real_scope, world_scope, ws_url
 from .world_case import YEAR, WorldCase
 
 
@@ -45,7 +44,7 @@ class RatingsRepositoryByPlayersTest(WorldCase):
 class RatingsServiceTest(WorldCase):
     def setUp(self):
         super().setUp()
-        self.ratings_service = build_pennant_ratings_service(self.world_id)
+        self.ratings_service = build_pennant_ratings_service(world_scope(self.world_id))
         players = self.pennant_players(self.pennant_team)
         self.batter_id, self.pitcher_id = players[0], players[9]
 
@@ -91,14 +90,14 @@ class RatingsServiceTest(WorldCase):
         self.assertEqual(card.cells, before.cells)
 
     def test_the_display_and_the_club_management_use_the_same_year(self):
-        club = build_club_service(self.world_id)
+        club = build_club_service(world_scope(self.world_id))
 
         self.assertEqual(self.ratings_service.current_year(), club._current_year())
         self.assertEqual(self.ratings_service.current_year(), YEAR)
 
     def test_the_year_moves_with_the_schedule_in_both(self):
         """試合が進んだあとも、表示と編成は同じ年を指す。"""
-        club = build_club_service(self.world_id)
+        club = build_club_service(world_scope(self.world_id))
         orm_models.PennantFixture.objects.all().delete()
         self.assertEqual(self.ratings_service.current_year(), club._current_year())
 
@@ -111,16 +110,16 @@ class RatingsServiceTest(WorldCase):
         self.assertEqual([row.cells for row in table.rows if row.id == self.batter_id], [()])
 
     def test_another_world_cannot_read_the_ratings(self):
-        other = build_pennant_world_service().create_world(
+        other = build_pennant_world_service(real_scope()).create_world(
             name="別の世界", owner_id=None, source_league_ids=[self.league.id], start_year=YEAR, seed=9
         )
-        other_service = build_pennant_ratings_service(other.world.id)
+        other_service = build_pennant_ratings_service(world_scope(other.world.id))
 
         self.assertIsNone(other_service.get_card(self.batter_id))
         self.assertEqual(
-            DjangoRatingsRepository(WorldScope.pennant(other.world.id)).find_by_players([self.batter_id], YEAR), []
+            DjangoRatingsRepository(world_scope(other.world.id)).find_by_players([self.batter_id], YEAR), []
         )
-        self.assertEqual(DjangoRatingsRepository(WorldScope.real()).find_by_players([self.batter_id], YEAR), [])
+        self.assertEqual(DjangoRatingsRepository(real_scope()).find_by_players([self.batter_id], YEAR), [])
 
 
 class PlayerDetailCardTest(WorldCase):
@@ -128,10 +127,8 @@ class PlayerDetailCardTest(WorldCase):
         super().setUp()
         players = self.pennant_players(self.pennant_team)
         self.batter_id, self.pitcher_id = players[0], players[9]
-        self.batter_url = reverse("pennant_player_detail", args=[self.world_id, self.pennant_team.id, self.batter_id])
-        self.pitcher_url = reverse(
-            "pennant_player_detail", args=[self.world_id, self.pennant_team.id, self.pitcher_id]
-        )
+        self.batter_url = ws_url("pennant_player_detail", self.world_id, self.pennant_team.id, self.batter_id)
+        self.pitcher_url = ws_url("pennant_player_detail", self.world_id, self.pennant_team.id, self.pitcher_id)
 
     def test_the_card_shows_the_grade_and_the_value(self):
         orm_models.PennantPlayerRatings.objects.filter(player_id=self.batter_id).update(
@@ -180,7 +177,7 @@ class PlayerDetailCardTest(WorldCase):
         self.assertNotIn("能力（", response.content.decode())
 
     def test_the_real_players_page_has_no_card(self):
-        url = reverse("player_detail", args=[self.team.id, self.real_batters[0]])
+        url = ws_url("player_detail", self.team.id, self.real_batters[0])
 
         content = self.client.get(url).content.decode()
 
@@ -191,7 +188,7 @@ class PlayerDetailCardTest(WorldCase):
 class TeamRatingsTableTest(WorldCase):
     def setUp(self):
         super().setUp()
-        self.url = reverse("pennant_player_list", args=[self.world_id, self.pennant_team.id])
+        self.url = ws_url("pennant_player_list", self.world_id, self.pennant_team.id)
         self.players = self.pennant_players(self.pennant_team)
         # 野手 9人のミートを背番号の順に高くそろえる（背番号 1 が最低、9 が最高）
         for offset, player_id in enumerate(self.players[:9]):
@@ -264,7 +261,7 @@ class TeamRatingsTableTest(WorldCase):
         self.assertIn("—", response.content.decode())
 
     def test_the_other_teams_ratings_are_visible(self):
-        url = reverse("pennant_player_list", args=[self.world_id, self.pennant_rival.id])
+        url = ws_url("pennant_player_list", self.world_id, self.pennant_rival.id)
 
         response = self.client.get(url + "?view=ratings")
 
@@ -272,7 +269,7 @@ class TeamRatingsTableTest(WorldCase):
         self.assertEqual(len(response.context["ratings_table"].rows), 9)
 
     def test_the_real_data_ignores_the_ratings_view(self):
-        real_url = reverse("player_list", args=[self.team.id])
+        real_url = ws_url("player_list", self.team.id)
 
         plain = self.client.get(real_url).content.decode()
         response = self.client.get(real_url + "?view=ratings")
@@ -286,7 +283,7 @@ class TeamRatingsTableTest(WorldCase):
         content = self.client.get(self.url + "?view=ratings").content.decode()
 
         self.assertEqual(len(self._names(content)), 9)
-        self.assertIn(f"/pennant/{self.world_id}/", content)
+        self.assertIn(ws_url("pennant_world", self.world_id), content)
 
 
 class FixtureFirstDateTest(WorldCase):
@@ -330,10 +327,10 @@ class FixtureFirstDateTest(WorldCase):
             ]
         )
 
-        service = build_pennant_ratings_service(self.world_id)
+        service = build_pennant_ratings_service(world_scope(self.world_id))
 
         self.assertEqual(service.current_year(), YEAR + 1)
-        self.assertEqual(build_club_service(self.world_id)._current_year(), YEAR + 1)
+        self.assertEqual(build_club_service(world_scope(self.world_id))._current_year(), YEAR + 1)
         table = service.get_table(self.pennant_team.id, pitchers=False)
         self.assertEqual(table.year, YEAR + 1)
         self.assertTrue(all(row.cells == () for row in table.rows))
@@ -352,10 +349,10 @@ class OutlookCardTest(WorldCase):
         orm_models.Player.objects.filter(id=self.young_id).update(birth_date=date(YEAR - 20, 6, 1))
         orm_models.Player.objects.filter(id=self.veteran_id).update(birth_date=date(YEAR - 31, 6, 1))
         orm_models.PennantPlayerRatings.objects.filter(player_id=self.young_id).update(potential=70)
-        self.service = build_pennant_ratings_service(self.world_id)
+        self.service = build_pennant_ratings_service(world_scope(self.world_id))
 
     def url(self, team, player_id) -> str:
-        return reverse("pennant_player_detail", args=[self.world_id, team.id, player_id])
+        return ws_url("pennant_player_detail", self.world_id, team.id, player_id)
 
     def expected_grade(self, player_id: int) -> str:
         (item,) = DjangoRatingsRepository(self.scope).find_by_players([player_id], YEAR)
@@ -433,5 +430,5 @@ class ClubTenureQueryTest(WorldCase):
     def test_players_of_another_club_or_world_are_not_read(self):
         ids = self.pennant_players(self.pennant_team)
         self.assertEqual(DjangoClubTenureQuery(self.scope).for_players(self.pennant_rival.id, ids), {})
-        self.assertEqual(DjangoClubTenureQuery(WorldScope.real()).for_players(self.pennant_team.id, ids), {})
-        self.assertEqual(DjangoClubTenureQuery(WorldScope.real()).for_players(self.team.id, ids), {})
+        self.assertEqual(DjangoClubTenureQuery(real_scope()).for_players(self.pennant_team.id, ids), {})
+        self.assertEqual(DjangoClubTenureQuery(real_scope()).for_players(self.team.id, ids), {})

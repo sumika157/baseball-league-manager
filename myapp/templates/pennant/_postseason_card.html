@@ -1,4 +1,4 @@
-{% comment %}
+{% load scoped %}{% comment %}
 GM ホームの「ポストシーズン」のカード（PostseasonCard を postseason で渡す）。公式戦を終え、ポストシーズンのある年だけ。
 開始前・進行中は、自軍の状況・次の試合の日と対戦・自軍のシリーズを出し、オーナーには進めるボタンを出す
 （このとき「シーズンを締める」のカードは出さない。home.html とビューが出し分ける）。
@@ -7,7 +7,7 @@ GM ホームの「ポストシーズン」のカード（PostseasonCard を post
 <div class="card mb-4" id="postseason">
   <div class="card-header d-flex justify-content-between align-items-center">
     <span>{{ postseason.year }}年 ポストシーズン（{{ postseason.status.value }}）</span>
-    <a href="{% url 'pennant_postseason_by_year' world.world_id postseason.year %}" class="card-header-link">勝ち上がりを見る</a>
+    <a href="{% workspace_url 'pennant_postseason_by_year' world.world_id postseason.year %}" class="card-header-link">勝ち上がりを見る</a>
   </div>
   <div class="card-body">
     {% if postseason.finished %}
@@ -33,7 +33,7 @@ GM ホームの「ポストシーズン」のカード（PostseasonCard を post
         <div class="mb-3">{% include 'pennant/_postseason_series.html' with series=postseason.own_series %}</div>
       {% endif %}
       {% if is_owner %}
-        <form method="post" action="{% url 'pennant_advance' world.world_id %}">
+        <form method="post" action="{% workspace_url 'pennant_advance' world.world_id %}">
           {% csrf_token %}
           <input type="hidden" name="expected_today" value="{{ postseason.expected_today }}">
           <div class="d-flex flex-wrap gap-2 mb-2">
@@ -46,7 +46,7 @@ GM ホームの「ポストシーズン」のカード（PostseasonCard を post
           {% if world.is_final_season %}
             ポストシーズンが終わると、この世界は終了します。
           {% else %}
-            戦力外はポストシーズン中も編成の「戦力外」で選べます（<a href="{% url 'pennant_club' world.world_id %}?tab=release">編成を開く</a>）。シーズンを締められるのは、ポストシーズンが終わってからです。
+            戦力外はポストシーズン中も編成の「戦力外」で選べます（<a href="{% workspace_url 'pennant_club' world.world_id %}?tab=release">編成を開く</a>）。シーズンを締められるのは、ポストシーズンが終わってからです。
           {% endif %}
         </p>
       {% endif %}

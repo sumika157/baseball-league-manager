@@ -25,7 +25,6 @@ from myapp.domain.exceptions import (
 )
 from myapp.domain.pennant.postseason import DAYS_BEFORE_POSTSEASON, PostseasonFormat, PostseasonStatus, SeriesStage
 from myapp.domain.pennant.schedule import AdvanceTarget, Fixture
-from myapp.domain.pennant.world import WorldScope
 from myapp.domain.value_objects import DepartureRoute, GameStage, Position
 from myapp.infrastructure import orm_models
 from myapp.infrastructure.queries import (
@@ -34,15 +33,16 @@ from myapp.infrastructure.queries import (
     DjangoSeasonPlayingTimeQuery,
     DjangoSimulationContextQuery,
 )
-from myapp.infrastructure.repositories import DjangoFixtureRepository, DjangoWorldRepository
+from myapp.infrastructure.repositories import DjangoFixtureRepository
 from myapp.presentation.views import (
+    build_league_view_service,
     build_pennant_offseason_service,
     build_pennant_postseason_service,
     build_pennant_season_service,
     build_pennant_world_view,
-    build_world_league_view_service,
 )
 
+from ..helpers import real_scope, world_ledger, world_scope
 from .world_case import PostseasonWorldCase
 
 YEAR = 2026
@@ -51,8 +51,8 @@ DECIDE_RETIREMENTS = "myapp.domain.pennant.offseason.decide_retirements"
 
 class AdvancePostseasonTest(PostseasonWorldCase):
     def test_the_world_keeps_its_format(self):
-        self.assertIs(DjangoWorldRepository().find_by_id(self.npb_world).postseason_format, PostseasonFormat.NPB)
-        self.assertIs(DjangoWorldRepository().find_by_id(self.none_world).postseason_format, PostseasonFormat.NONE)
+        self.assertIs(world_ledger().find_by_id(self.npb_world).postseason_format, PostseasonFormat.NPB)
+        self.assertIs(world_ledger().find_by_id(self.none_world).postseason_format, PostseasonFormat.NONE)
         self.assertIs(self.bracket(self.npb_world).status, PostseasonStatus.NOT_STARTED)
 
     def test_one_day_at_a_time_equals_to_the_end_at_once(self):
@@ -71,7 +71,7 @@ class AdvancePostseasonTest(PostseasonWorldCase):
         )
 
     def test_it_goes_through_the_bracket_to_a_champion(self):
-        last_regular = DjangoPostseasonQuery(WorldScope.pennant(self.npb_world)).last_regular_date(YEAR)
+        last_regular = DjangoPostseasonQuery(world_scope(self.npb_world)).last_regular_date(YEAR)
         report = self.advance(self.npb_world, AdvanceTarget.POSTSEASON_END)
 
         self.assertIs(report.status, PostseasonStatus.FINISHED)
@@ -91,9 +91,7 @@ class AdvancePostseasonTest(PostseasonWorldCase):
         self.assertEqual(len(bracket.results), report.games)
         # 試合は世界の今日を進めるが、年はまたがない
         self.assertTrue(all(game.year == YEAR for game in games))
-        self.assertEqual(
-            DjangoSimulationContextQuery(WorldScope.pennant(self.npb_world)).last_played_on(), report.today
-        )
+        self.assertEqual(DjangoSimulationContextQuery(world_scope(self.npb_world)).last_played_on(), report.today)
 
     def test_the_first_stage_is_played_at_the_second_place_teams_home(self):
         report = self.advance(self.npb_world)
@@ -106,7 +104,7 @@ class AdvancePostseasonTest(PostseasonWorldCase):
 
     def test_the_year_and_the_ratings_year_stay_in_the_same_season(self):
         self.advance(self.npb_world, AdvanceTarget.POSTSEASON_END)
-        context = build_pennant_world_view().get_context(self.npb_world)
+        context = build_pennant_world_view(real_scope().workspace_id).get_context(self.npb_world)
 
         self.assertEqual(context.season_year, YEAR)
         self.assertGreater(context.today, date(YEAR, 3, 1))
@@ -136,10 +134,10 @@ class AdvancePostseasonTest(PostseasonWorldCase):
 
     def test_the_regular_season_cannot_use_the_postseason_range(self):
         with self.assertRaises(InvalidSchedule):
-            build_pennant_season_service(self.npb_world).advance(AdvanceTarget.POSTSEASON_END)
+            build_pennant_season_service(world_scope(self.npb_world)).advance(AdvanceTarget.POSTSEASON_END)
 
     def test_a_stale_screen_is_refused(self):
-        today = DjangoSimulationContextQuery(WorldScope.pennant(self.npb_world)).last_played_on()
+        today = DjangoSimulationContextQuery(world_scope(self.npb_world)).last_played_on()
         with self.assertRaises(AlreadyAdvanced):
             self.advance(self.npb_world, expected_today=today - timedelta(days=1))
         self.assertFalse(self.postseason_games(self.npb_world).exists())
@@ -148,7 +146,7 @@ class AdvancePostseasonTest(PostseasonWorldCase):
 
     def test_advancing_twice_at_the_same_time_makes_no_double_games(self):
         """計算している間に別のリクエストが進めたら、書かずに AlreadyAdvanced（同じ日の試合を2つ作らない）。"""
-        service = build_pennant_postseason_service(self.npb_world)
+        service = build_pennant_postseason_service(world_scope(self.npb_world))
         atomic = service._atomic
 
         def racing():
@@ -165,11 +163,11 @@ class AdvancePostseasonTest(PostseasonWorldCase):
 
     def test_the_postseason_does_not_change_the_regular_season(self):
         """ポストシーズンの試合は、順位表・試合一覧・オフの出場機会（公式戦の集計）に混ざらない。"""
-        scope = WorldScope.pennant(self.npb_world)
+        scope = world_scope(self.npb_world)
 
         def regular():
             return (
-                build_world_league_view_service(self.npb_world).get_league_standings(YEAR),
+                build_league_view_service(world_scope(self.npb_world)).get_league_standings(YEAR),
                 DjangoGameListQuery(scope).list_rows(year=YEAR),
                 DjangoSeasonPlayingTimeQuery(scope).for_year(YEAR),
                 DjangoPostseasonQuery(scope).last_regular_date(YEAR),
@@ -183,9 +181,7 @@ class AdvancePostseasonTest(PostseasonWorldCase):
 
     def test_the_postseason_cannot_start_during_the_regular_season(self):
         teams = list(orm_models.Team.objects.filter(league__world_id=self.npb_world).values_list("id", flat=True))
-        DjangoFixtureRepository(WorldScope.pennant(self.npb_world)).add_all(
-            [Fixture(date(YEAR, 11, 30), teams[0], teams[1])]
-        )
+        DjangoFixtureRepository(world_scope(self.npb_world)).add_all([Fixture(date(YEAR, 11, 30), teams[0], teams[1])])
 
         with self.assertRaises(SeasonNotFinished):
             self.advance(self.npb_world)
@@ -194,8 +190,8 @@ class AdvancePostseasonTest(PostseasonWorldCase):
 
 class ClosingTest(PostseasonWorldCase):
     def test_the_season_cannot_be_closed_until_the_postseason_is_over(self):
-        offseason = build_pennant_offseason_service(self.npb_world)
-        scope = WorldScope.pennant(self.npb_world)
+        offseason = build_pennant_offseason_service(world_scope(self.npb_world))
+        scope = world_scope(self.npb_world)
 
         option = offseason.close_option()
         self.assertFalse(option.can_close)
@@ -221,7 +217,7 @@ class ClosingTest(PostseasonWorldCase):
             self.advance(self.npb_world)
 
     def test_a_world_without_a_postseason_closes_right_away(self):
-        offseason = build_pennant_offseason_service(self.none_world)
+        offseason = build_pennant_offseason_service(world_scope(self.none_world))
 
         self.assertTrue(offseason.close_option().can_close)
         self.assertEqual(offseason.close_season().year, YEAR)
@@ -231,7 +227,7 @@ class ReleasesDuringThePostseasonTest(PostseasonWorldCase):
     """戦力外は公式戦を終えれば選べる（ポストシーズン中も）。指名を使うのは締めるときだけ。"""
 
     def test_the_release_tab_is_open_during_the_postseason(self):
-        offseason = build_pennant_offseason_service(self.npb_world)
+        offseason = build_pennant_offseason_service(world_scope(self.npb_world))
         self.advance(self.npb_world)
 
         self.assertTrue(offseason.can_choose_releases())
@@ -240,7 +236,7 @@ class ReleasesDuringThePostseasonTest(PostseasonWorldCase):
         self.assertFalse(offseason.close_option().can_close, "締めるのはポストシーズンが終わってから")
 
     def test_releases_saved_during_the_postseason_are_used_when_the_season_is_closed(self):
-        offseason = build_pennant_offseason_service(self.npb_world)
+        offseason = build_pennant_offseason_service(world_scope(self.npb_world))
         self.advance(self.npb_world)
         # 指名打者は位置の最低人数が無いので、この小さな名簿でも外せる
         chosen = next(
@@ -264,17 +260,15 @@ class ReleasesDuringThePostseasonTest(PostseasonWorldCase):
 
     def test_the_release_tab_stays_closed_during_the_regular_season(self):
         teams = list(orm_models.Team.objects.filter(league__world_id=self.npb_world).values_list("id", flat=True))
-        DjangoFixtureRepository(WorldScope.pennant(self.npb_world)).add_all(
-            [Fixture(date(YEAR, 11, 30), teams[0], teams[1])]
-        )
-        offseason = build_pennant_offseason_service(self.npb_world)
+        DjangoFixtureRepository(world_scope(self.npb_world)).add_all([Fixture(date(YEAR, 11, 30), teams[0], teams[1])])
+        offseason = build_pennant_offseason_service(world_scope(self.npb_world))
 
         self.assertFalse(offseason.can_choose_releases())
         with self.assertRaises(SeasonNotFinished):
             offseason.set_releases([], expected_year=YEAR)
 
     def test_a_world_without_a_postseason_keeps_the_tab_until_it_is_closed(self):
-        offseason = build_pennant_offseason_service(self.none_world)
+        offseason = build_pennant_offseason_service(world_scope(self.none_world))
         self.assertTrue(offseason.can_choose_releases())
 
         offseason.close_season(expected_year=YEAR)

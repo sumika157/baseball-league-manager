@@ -17,15 +17,14 @@ from urllib.parse import urlencode
 
 from django.db import connection
 from django.test.utils import CaptureQueriesContext
-from django.urls import reverse
 
 from myapp.domain.pennant.draft import DraftRoute
 from myapp.domain.pennant.draft_order import DraftOrderRule
 from myapp.domain.value_objects import Position
 from myapp.infrastructure import orm_models
-from myapp.infrastructure.queries import DjangoWorldSummaryQuery
 from myapp.presentation.views import build_pennant_draft_service, build_pennant_offseason_service
 
+from ..helpers import world_scope, world_summary_query, ws_url
 from .test_pennant_draft_screens import DraftScreenCase
 from .world_case import YEAR
 
@@ -42,7 +41,7 @@ class MeetingBoardTest(DraftScreenCase):
         self.start()
         first = self.view()
         prospect = next(row for row in first.prospects if row.selectable)
-        build_pennant_draft_service(self.none_world).nominate(
+        build_pennant_draft_service(world_scope(self.none_world)).nominate(
             prospect.key, expected_year=YEAR, expected_seq=first.last_seq
         )
         draft = self.view()
@@ -69,8 +68,8 @@ class MeetingBoardTest(DraftScreenCase):
         orm_models.PennantWorld.objects.filter(id=self.none_world).update(
             draft_order_rule=DraftOrderRule.ALL_LOTTERY.value
         )
-        started = build_pennant_draft_service(self.none_world).start(expected_year=YEAR)
-        finished = build_pennant_draft_service(self.none_world).auto_complete(
+        started = build_pennant_draft_service(world_scope(self.none_world)).start(expected_year=YEAR)
+        finished = build_pennant_draft_service(world_scope(self.none_world)).auto_complete(
             expected_year=YEAR, expected_seq=started.last_seq
         )
         draft = self.view()
@@ -98,7 +97,7 @@ class ProspectFilterTest(DraftScreenCase):
         self.client.force_login(self.owner)
 
     def test_filters_by_position_and_route(self):
-        draft = build_pennant_draft_service(self.none_world).view(
+        draft = build_pennant_draft_service(world_scope(self.none_world)).view(
             expected_year=YEAR, position=Position.PITCHER.name, route=DraftRoute.UNIVERSITY.name
         )
 
@@ -137,7 +136,7 @@ class ProspectFilterTest(DraftScreenCase):
         )
 
     def test_nominating_keeps_the_sort_and_filter(self):
-        draft = build_pennant_draft_service(self.none_world).view(expected_year=YEAR, position="PITCHER")
+        draft = build_pennant_draft_service(world_scope(self.none_world)).view(expected_year=YEAR, position="PITCHER")
         prospect = next(row for row in draft.prospects if row.selectable)
         sent = {"sort": "age", "dir": "asc", "position": "PITCHER", "route": ""}
 
@@ -152,7 +151,7 @@ class ProspectFilterTest(DraftScreenCase):
 
 class WorldListDraftingTest(DraftScreenCase):
     def list_rows(self):
-        response = self.client.get(reverse("pennant_index"))
+        response = self.client.get(ws_url("pennant_index"))
         rows = [*response.context["worlds"].mine, *response.context["worlds"].others]
         return response, {row.context.world_id: row for row in rows}
 
@@ -167,19 +166,19 @@ class WorldListDraftingTest(DraftScreenCase):
         self.assertFalse(rows[self.npb_world].draft_in_progress)
         self.assertContains(response, "ドラフト会議中")
 
-        service = build_pennant_draft_service(self.none_world)
+        service = build_pennant_draft_service(world_scope(self.none_world))
         service.auto_complete(expected_year=YEAR, expected_seq=self.last_seq())
         _, rows = self.list_rows()
         self.assertTrue(rows[self.none_world].draft_in_progress, "指名を終えて締める前も会議中")
 
-        build_pennant_offseason_service(self.none_world).close_season(expected_year=YEAR)
+        build_pennant_offseason_service(world_scope(self.none_world)).close_season(expected_year=YEAR)
         response, rows = self.list_rows()
         self.assertFalse(rows[self.none_world].draft_in_progress)
         self.assertNotContains(response, 'data-testid="world-drafting"')
 
     def test_the_list_reads_the_meetings_with_one_query_regardless_of_the_worlds(self):
         """会議を再生せず、世界の数にかかわらず一定のクエリ数で読む（会議を始めても数は変わらない）。"""
-        query = DjangoWorldSummaryQuery()
+        query = world_summary_query()
         with CaptureQueriesContext(connection) as before:
             query.list_all()
         self.start()

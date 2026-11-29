@@ -13,7 +13,9 @@
 支配下は本指名・育成は育成ドラフト）を付け、入団の経路はそこから導く（`DraftPick.acquisition_route`）。助っ人はドラフトを
 持たず、経路は新外国人。順位は球団 × ドラフト年 × 本指名/育成ごとに、既にある最大の順位の次から1つずつ振る
 （重複しない）。育成ドラフトの選手の経歴は、育成で指名できる経路（`DraftRoute.allows_development_pick`。
-社会人は不可。#307）からだけ引く。
+社会人は不可。#307）からだけ引く。1人ぶんの組み立て（名前・年齢・経歴・加入年・指名）は domain の
+`virtual_players/veteran.py` の `draw_veteran`（ワークスペースの見本のリーグと同じ規則。W5 #81 で切り出し、
+同じ `--seed` でも切り出す前とは違う選手になる）。
 
 氏名は「苗字＋名前」を漢字プールから組み合わせて作るため、よみがな（カタカナ）と
 背ネーム（ユニフォーム背面のヘボン式アルファベット表記）もプール側に持たせてある。
@@ -31,31 +33,23 @@ from django.db import transaction
 from django.db.models import Max
 
 from myapp.domain.exceptions import DomainError, RegisteredPlayerLimitExceeded
-from myapp.domain.pennant.draft import DraftRoute
 from myapp.domain.pennant.roster import DEVELOPMENT_BAND, OPENING_REGISTERED_BAND
 from myapp.domain.pennant.world import WorldScope
 from myapp.domain.value_objects import (
     DEVELOPMENTAL_FIRST_NUMBERS,
     DEVELOPMENTAL_MIN_NUMBER,
     DEVELOPMENTAL_SPARE_NUMBERS,
-    AcquisitionRoute,
     ContractStatus,
-    DraftPick,
     JerseyNumber,
     Position,
     ensure_quota_not_exceeded,
 )
 from myapp.domain.virtual_players import generator, pools
+from myapp.domain.virtual_players.veteran import ALL_PATHS, DEVELOPMENT_PATHS, draw_veteran
 from myapp.infrastructure.repositories import draft_columns
 from myapp.infrastructure.scoping import players_in, stints_in, teams_in
+from myapp.management.workspaces import add_workspace_argument, real_scope_for_key
 from myapp.models import Player, PlayerStint
-
-# 投入・補正の対象は実データだけ。ペナントの世界の球団・選手には触れない
-REAL_SCOPE = WorldScope.real()
-
-# 経歴の経路（育成ドラフトの選手は、育成で指名できる経路だけ。規則の出典は `DraftRoute.allows_development_pick`）
-ALL_PATHS = tuple(generator.AmateurPath)
-DEVELOPMENT_PATHS = DraftRoute.development_amateur_paths()
 
 # 支配下の背番号（00・0〜99）
 REGISTERED_NUMBERS = ["00", "0", *map(str, range(1, DEVELOPMENTAL_MIN_NUMBER))]
@@ -94,6 +88,7 @@ class Command(BaseCommand):
     help = "各チームに仮想の選手データを投入する（既存の選手・在籍は残す）"
 
     def add_arguments(self, parser):
+        add_workspace_argument(parser, help="投入・補正するワークスペースの key（必須）")
         parser.add_argument("--seed", type=int, default=None, help="乱数シード（再現用）")
         parser.add_argument("--dry-run", action="store_true", help="投入せず件数だけ表示する")
         parser.add_argument(
@@ -118,7 +113,15 @@ class Command(BaseCommand):
             ),
         )
 
+    def _real_scope(self) -> WorldScope:
+        """投入・補正の対象（`--workspace` の実データだけ。ほかのワークスペースとペナントの世界には触れない）。
+
+        `handle` の最初に1回だけ決めて覚える。
+        """
+        return self._scope
+
     def handle(self, *args, **options):
+        self._scope = real_scope_for_key(options["workspace"])
         # 乱数源はこのコマンドの中だけで持つ（生成の関数は rng を引数に取る）
         rng = random.Random(options["seed"])
 
@@ -138,12 +141,12 @@ class Command(BaseCommand):
 
     def _fill_rosters(self, rng, *, dry_run):
         today = date.today()
-        used_names = set(players_in(REAL_SCOPE).values_list("name", flat=True))
+        used_names = set(players_in(self._real_scope()).values_list("name", flat=True))
 
         with transaction.atomic():
             tallies = [
                 self._fill_team(rng, team, used_names=used_names, today=today, dry_run=dry_run)
-                for team in teams_in(REAL_SCOPE).select_related("league")
+                for team in teams_in(self._real_scope()).select_related("league")
             ]
             if dry_run:
                 transaction.set_rollback(True)
@@ -281,15 +284,14 @@ class Command(BaseCommand):
         rng.shuffle(available)
         return available
 
-    @staticmethod
-    def _next_rounds(team) -> Counter[tuple[int, bool]]:
+    def _next_rounds(self, team) -> Counter[tuple[int, bool]]:
         """球団の既存の選手の、ドラフト年 × 本指名/育成ごとの最大の順位（次に振る順位はこれ＋1）。
 
         指名した球団は最初の在籍で分かるが、ここではこの球団に在籍したことのある選手をすべて数える
         （移籍してきた選手の順位まで避けるので、番号が飛ぶことはあっても重複はしない）。
         """
         rows = (
-            players_in(REAL_SCOPE)
+            players_in(self._real_scope())
             .filter(stints__team=team, draft_year__isnull=False, draft_round__isnull=False)
             .values("draft_year", "is_development_draft")
             .annotate(last=Max("draft_round"))
@@ -303,67 +305,49 @@ class Command(BaseCommand):
 
     @staticmethod
     def _new_player(rng, *, position, contract, is_foreign, number, used_names, today, next_rounds):
-        """未保存の選手と在籍を作る。(選手, 在籍, 苗字のローマ字, 名前のローマ字)。"""
-        if is_foreign:
-            name, name_kana, country, surname_romaji, given_romaji = generator.foreign_name(rng, used_names)
-            birthplace = country
-        else:
-            name, name_kana, surname_romaji, given_romaji = generator.japanese_name(rng, used_names)
-            birthplace = generator.prefecture(rng)
+        """未保存の選手と在籍を作る。(選手, 在籍, 苗字のローマ字, 名前のローマ字)。
 
-        mean, sd, youngest, oldest = (
-            generator.DEVELOPMENTAL_AGE if contract is ContractStatus.DEVELOPMENTAL else generator.REGISTERED_AGE
+        名前・プロフィール・加入年・指名・経路は domain の `veteran.draw_veteran`（見本のリーグと同じ規則）。
+        `next_rounds` は球団の（ドラフト年, 育成か）→ 最後の順位で、日本人を作るたびに次の番号を書き足す。
+        """
+        veteran = draw_veteran(
+            rng,
+            position,
+            contract=contract,
+            is_foreign=is_foreign,
+            as_of=today,
+            used_names=used_names,
+            draft_rounds=next_rounds,
         )
-        age = max(youngest, min(oldest, round(rng.gauss(mean, sd))))
-        birth_date = generator.birth_date_for(rng, age=age, as_of=today)
-        paths = DEVELOPMENT_PATHS if contract is ContractStatus.DEVELOPMENTAL else ALL_PATHS
-        career = generator.amateur_career(rng, is_foreign=is_foreign, birthplace=birthplace, paths=paths)
-        # プロ入りの年（加入年）。経歴のプロ入りの年齢で、今の年齢を超えない
-        joined_year = birth_date.year + min(career.debut_age, age)
-        draft = None
-        route = AcquisitionRoute.NEW_FOREIGN
-        if not is_foreign:
-            # 日本人はドラフトを経て入る。プロ入りの前年の秋に指名され、加入年はその翌年（`DraftPick.entry_year`）。
-            # 順位は球団 × 年 × 本指名/育成ごとに次の番号
-            is_development = contract is ContractStatus.DEVELOPMENTAL
-            draft_year = joined_year - 1
-            next_rounds[(draft_year, is_development)] += 1
-            draft = DraftPick(
-                year=draft_year, round=next_rounds[(draft_year, is_development)], is_development=is_development
-            )
-            joined_year = draft.entry_year
-            route = draft.acquisition_route
         # ORM に直接書くので、集約が守る区分の規則（背番号の桁・経路と区分の対応）をここで確かめる
         contract.ensure_number_fits(JerseyNumber(number))
-        route.ensure_fits_contract(contract)
-        throws, bats = generator.handedness(rng, position)
-        height_cm, weight_kg = generator.physique(rng, position)
-
+        veteran.acquired_via.ensure_fits_contract(contract)
+        profile = veteran.profile
         player = Player(
-            name=name,
-            name_kana=name_kana,
+            name=veteran.name,
+            name_kana=profile.name_kana,
             position=position.value,
-            birth_date=birth_date,
-            throws=throws.value,
-            bats=bats.value,
-            height_cm=height_cm,
-            weight_kg=weight_kg,
-            birthplace=birthplace,
-            **draft_columns(draft),
-            high_school=career.high_school,
-            university=career.university,
-            corporate_team=career.corporate_team,
-            nationality=birthplace if is_foreign else "",
-            is_foreign_player=is_foreign,
+            birth_date=profile.birth_date,
+            throws=profile.throws.value if profile.throws else "",
+            bats=profile.bats.value if profile.bats else "",
+            height_cm=profile.height_cm,
+            weight_kg=profile.weight_kg,
+            birthplace=profile.birthplace,
+            **draft_columns(profile.draft),
+            high_school=profile.high_school,
+            university=profile.university,
+            corporate_team=profile.corporate_team,
+            nationality=profile.nationality,
+            is_foreign_player=profile.is_foreign_player,
         )
         stint = PlayerStint(
             number=number,
-            from_year=joined_year,
+            from_year=veteran.from_year,
             to_year=None,
             signed_as=contract.value,
-            acquired_via=route.value,
+            acquired_via=veteran.acquired_via.value,
         )
-        return player, stint, surname_romaji, given_romaji
+        return player, stint, veteran.surname_romaji, veteran.given_romaji
 
     def _apply_back_names(self, team, new_players):
         """新規追加分を、既存の在籍者も含めたチーム内の同姓関係で背ネーム付けする。"""
@@ -411,7 +395,9 @@ class Command(BaseCommand):
             Player.objects.bulk_update(stale, ["back_name"])
 
     def _refresh_schools(self, rng, *, dry_run):
-        targets = list(players_in(REAL_SCOPE).filter(is_foreign_player=False).exclude(name__in=ORIGINAL_PLAYER_NAMES))
+        targets = list(
+            players_in(self._real_scope()).filter(is_foreign_player=False).exclude(name__in=ORIGINAL_PLAYER_NAMES)
+        )
         to_update = []
         for player in targets:
             paths = DEVELOPMENT_PATHS if player.is_development_draft else ALL_PATHS
@@ -431,8 +417,10 @@ class Command(BaseCommand):
         )
 
     def _rename_existing(self, rng, *, dry_run):
-        targets = players_in(REAL_SCOPE).filter(is_foreign_player=False).exclude(name__in=ORIGINAL_PLAYER_NAMES)
-        used_names = set(players_in(REAL_SCOPE).values_list("name", flat=True))
+        targets = (
+            players_in(self._real_scope()).filter(is_foreign_player=False).exclude(name__in=ORIGINAL_PLAYER_NAMES)
+        )
+        used_names = set(players_in(self._real_scope()).values_list("name", flat=True))
         renamed = 0
 
         with transaction.atomic():
@@ -469,7 +457,7 @@ class Command(BaseCommand):
         foreign_given_lookup = {kana: romaji for group in pools.FOREIGN_GROUPS for kana, romaji in group["given"]}
         foreign_surname_lookup = {kana: romaji for group in pools.FOREIGN_GROUPS for kana, romaji in group["surname"]}
 
-        players = list(players_in(REAL_SCOPE))
+        players = list(players_in(self._real_scope()))
         surname_romaji_by_id = {}
         given_romaji_by_id = {}
         name_kana_by_id = {}
@@ -507,7 +495,9 @@ class Command(BaseCommand):
             given_romaji_by_id[player.id] = given_romaji
 
         # チームごとに同姓を数え、背ネームを決める（在籍していない選手は苗字のみ）。
-        team_by_player_id = {s.player_id: s.team_id for s in stints_in(REAL_SCOPE).filter(to_year__isnull=True)}
+        team_by_player_id = {
+            s.player_id: s.team_id for s in stints_in(self._real_scope()).filter(to_year__isnull=True)
+        }
         counts_by_team = defaultdict(Counter)
         for player_id, surname_romaji in surname_romaji_by_id.items():
             team_id = team_by_player_id.get(player_id)

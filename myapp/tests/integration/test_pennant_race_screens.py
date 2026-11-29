@@ -12,7 +12,6 @@ from unittest import mock
 from django.db import connection
 from django.test import SimpleTestCase
 from django.test.utils import CaptureQueriesContext
-from django.urls import reverse
 
 from myapp.application.dto import LeagueStandings, StandingRow, WorldContext
 from myapp.application.pennant_home import _LABELS, PennantHomeService
@@ -27,18 +26,17 @@ from myapp.application.pennant_race import (
 )
 from myapp.domain.pennant.schedule import AdvanceTarget, Fixture
 from myapp.domain.pennant.season import POSTSEASON_SCREEN_TARGETS, SCREEN_ADVANCE_TARGETS, SeasonPhase
-from myapp.domain.pennant.world import WorldScope
 from myapp.infrastructure import orm_models
-from myapp.infrastructure.queries import DjangoGameListQuery, DjangoWorldSummaryQuery
+from myapp.infrastructure.queries import DjangoGameListQuery
 from myapp.presentation.views import (
+    build_league_view_service,
     build_pennant_home_service,
     build_pennant_offseason_service,
     build_pennant_season_service,
     build_pennant_world_view,
-    build_world_league_view_service,
 )
 
-from ..helpers import max_games_per_advance
+from ..helpers import max_games_per_advance, real_scope, world_scope, world_summary_query, ws_url
 from .test_pennant_advance import SEASON_GAMES, YEAR
 from .test_pennant_home import FinishedSeasonCase, HomeCase
 
@@ -85,7 +83,7 @@ class AdvanceUnitsTest(HomeCase):
 
         self.post_advance("month_end")
 
-        last = build_pennant_season_service(self.world_a)._context_query.last_played_on()
+        last = build_pennant_season_service(world_scope(self.world_a))._context_query.last_played_on()
         self.assertEqual((last.month, (last + timedelta(days=1)).month), (3, 4), "開幕した3月の最後の試合日まで")
         self.assertEqual(self.games_in(), 4, "3月27日〜31日（月曜は休み）")
 
@@ -153,11 +151,11 @@ class RaceBandBeforeTheEndTest(HomeCase):
         before = self.client.get(self.home_url()).content.decode()
         self.start_season()
         for _ in range(3):
-            build_pennant_season_service(self.world_a).advance(AdvanceTarget.DAY)
+            build_pennant_season_service(world_scope(self.world_a)).advance(AdvanceTarget.DAY)
         # 単独首位は残りを全勝すれば必ず首位なので、「マジックが残り試合以内なら点灯」の規則（race.py）どおり
         # 序盤でも点灯する（球団3つでも 3勝0敗でマジック139）。
         # 結果に依存しないよう、首位でない（または並んでいる）側から見る
-        (league,) = build_world_league_view_service(self.world_a).get_league_standings(YEAR)
+        (league,) = build_league_view_service(world_scope(self.world_a)).get_league_standings(YEAR)
         orm_models.PennantWorld.objects.filter(id=self.world_a).update(managed_team_id=league.rows[-1].team_id)
         early = self.client.get(self.home_url()).content.decode()
 
@@ -167,11 +165,11 @@ class RaceBandBeforeTheEndTest(HomeCase):
     def test_the_world_list_summary_query_count_does_not_grow_with_the_number_of_worlds(self):
         self.start_season()
         with CaptureQueriesContext(connection) as before:
-            DjangoWorldSummaryQuery().list_all()
+            world_summary_query().list_all()
         self._create_world("世界D", seed=9)
         self._create_world("世界E", seed=10)
         with CaptureQueriesContext(connection) as after:
-            rows = DjangoWorldSummaryQuery().list_all()
+            rows = world_summary_query().list_all()
 
         self.assertGreaterEqual(len(rows), 5)
         self.assertEqual(len(before), len(after))
@@ -183,7 +181,7 @@ class RaceBandTest(FinishedSeasonCase):
         orm_models.PennantWorld.objects.filter(id=self.world_a).update(managed_team_id=leader)
 
         home = self.client.get(self.home_url()).content.decode()
-        index = self.client.get(reverse("pennant_index")).content.decode()
+        index = self.client.get(ws_url("pennant_index")).content.decode()
 
         self.assertIn("優勝確定", home)
         self.assertIn("優勝争い", home)
@@ -195,7 +193,7 @@ class RaceBandTest(FinishedSeasonCase):
         orm_models.PennantWorld.objects.filter(id=self.world_a).update(managed_team_id=runner_up.id)
 
         home = self.client.get(self.home_url()).content.decode()
-        index = self.client.get(reverse("pennant_index")).content.decode()
+        index = self.client.get(ws_url("pennant_index")).content.decode()
 
         self.assertNotIn("優勝争い", home)
         self.assertNotIn("優勝確定", index)
@@ -206,7 +204,7 @@ class RaceBandTest(FinishedSeasonCase):
 
         with mock.patch("myapp.application.pennant_view.is_final_season", return_value=True):
             home = self.client.get(self.home_url()).content.decode()
-            index = self.client.get(reverse("pennant_index")).content.decode()
+            index = self.client.get(ws_url("pennant_index")).content.decode()
 
         self.assertIn("世界の終了（1シーズン）", home)
         self.assertIn("優勝</span>", home)
@@ -215,9 +213,9 @@ class RaceBandTest(FinishedSeasonCase):
 
     def test_the_yearly_standings_of_the_finale_match_the_standings_screen(self):
         """世界の終了の通算が読む年ごとの順位は、順位表と同じ規則（domain の standings）から出る。"""
-        service = build_pennant_home_service(self.world_a)
+        service = build_pennant_home_service(world_scope(self.world_a))
 
-        view = build_world_league_view_service(self.world_a)
+        view = build_league_view_service(world_scope(self.world_a))
 
         ((final,),) = [f.standings for f in _finals_of(service, view, [YEAR])]
         (shown,) = view.get_league_standings(YEAR)
@@ -232,14 +230,14 @@ class RaceBandTest(FinishedSeasonCase):
     def test_two_seasons_add_up_in_the_finale_and_the_second_year_reads_the_first_years_final_rank(self):
         leader = self.leader
         orm_models.PennantWorld.objects.filter(id=self.world_a).update(managed_team_id=leader)
-        build_pennant_offseason_service(self.world_a).close_season()
-        build_pennant_season_service(self.world_a).advance(AdvanceTarget.SEASON_END)
-        home_service = build_pennant_home_service(self.world_a)
-        view = build_world_league_view_service(self.world_a)
-        context = build_pennant_world_view().get_context(self.world_a)
+        build_pennant_offseason_service(world_scope(self.world_a)).close_season()
+        build_pennant_season_service(world_scope(self.world_a)).advance(AdvanceTarget.SEASON_END)
+        home_service = build_pennant_home_service(world_scope(self.world_a))
+        view = build_league_view_service(world_scope(self.world_a))
+        context = build_pennant_world_view(real_scope().workspace_id).get_context(self.world_a)
 
         with mock.patch("myapp.application.pennant_view.is_final_season", return_value=True):
-            context = build_pennant_world_view().get_context(self.world_a)
+            context = build_pennant_world_view(real_scope().workspace_id).get_context(self.world_a)
             home = home_service.get_home(context, include_advance=False)
 
         both = {f.year: f.standings for f in _finals_of(home_service, view, [YEAR, YEAR + 1])}
@@ -253,9 +251,7 @@ class RaceBandTest(FinishedSeasonCase):
         self.assertEqual([s.year for s in finale.seasons], [YEAR, YEAR + 1])
         self.assertEqual((finale.wins, finale.losses), (sum(r.wins for r in own), sum(r.losses for r in own)))
         self.assertEqual([s.rank for s in finale.seasons], [r.rank for r in own])
-        tiebreak = tiebreak_for(
-            YEAR + 1, games=DjangoGameListQuery(WorldScope.pennant(self.world_a)), league_view=view
-        )
+        tiebreak = tiebreak_for(YEAR + 1, games=DjangoGameListQuery(world_scope(self.world_a)), league_view=view)
         last_years = {r.team_id: r.rank for r in both[YEAR][0].rows}
         self.assertEqual(tiebreak.previous_rank(), last_years, "2年目の前年の順位は1年目の最終順位")
 
@@ -275,7 +271,7 @@ class RaceBandTest(FinishedSeasonCase):
 
     def test_the_finale_is_not_shown_before_the_final_season_ends(self):
         home = self.client.get(self.home_url()).content.decode()
-        index = self.client.get(reverse("pennant_index")).content.decode()
+        index = self.client.get(ws_url("pennant_index")).content.decode()
 
         self.assertNotIn("世界の終了", home)
         self.assertIn(f"{YEAR}年 · シーズン終了", index)

@@ -12,7 +12,7 @@
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping, Sequence
-from datetime import date
+from datetime import date, datetime
 from typing import Protocol, runtime_checkable
 
 from ..domain.entities import Game
@@ -31,6 +31,10 @@ from .dto import (
     GameRow,
     HomeAttendance,
     HomeStadium,
+    InvitationPreview,
+    InvitationRow,
+    LeagueSetupRow,
+    MemberRow,
     OffseasonFacts,
     PayrollMember,
     PeriodBatting,
@@ -41,9 +45,14 @@ from .dto import (
     ServiceHistory,
     SimulationContext,
     SimulationTeam,
+    StadiumSetupRow,
     StaffTenureRow,
     TeamAnalysisFacts,
+    TeamSetupRow,
     TeamSummary,
+    WorkspaceContents,
+    WorkspaceContext,
+    WorkspaceRow,
     WorldSummary,
 )
 
@@ -136,17 +145,17 @@ class SimulationContextQuery(Protocol):
 
 @runtime_checkable
 class WorldSummaryQuery(Protocol):
-    """世界の見出し（今日・局面の材料・受け持つ球団）の参照。世界の台帳そのものなので範囲は持たない。
+    """世界の見出し（今日・局面の材料・受け持つ球団）の参照。世界の台帳そのもので、実装はワークスペースで絞る。
 
     **世界の数にかかわらず、一定のクエリ数でまとめて読む**（世界ごとにサービスを組み立てて読み直さない）。
     """
 
     def get(self, world_id: int) -> WorldSummary:
-        """無ければ WorldNotFound。"""
+        """無ければ（ほかのワークスペースの世界でも）WorldNotFound。"""
         ...
 
     def list_all(self) -> list[WorldSummary]:
-        """新しく作った世界から順に。"""
+        """このワークスペースの世界を、新しく作った世界から順に。"""
         ...
 
 
@@ -406,6 +415,64 @@ class AwardQuery(Protocol):
 
 
 @runtime_checkable
+class WorkspaceAccessQuery(Protocol):
+    """URL の key と利用者から、ワークスペースとその人の権限を引く台帳（範囲は取らない）。
+
+    読むのはワークスペースの行・編集者の行の有無・担当チームの id という**権限の事実**だけで、判定は
+    domain の `WorkspaceAccess` が行う。ワークスペースの中のデータ（リーグ・試合など）は読まない。
+    """
+
+    def resolve(self, key: str, user_id: int | None) -> WorkspaceContext:
+        """key のワークスペースと、`user_id`（未ログインなら None）の権限。無い key は `WorkspaceNotFound`。
+
+        見えるかどうか（`access.can_view()`）は呼ぶ側が見る（非公開でも行は返す。部外者には `NONE` の権限）。
+        """
+        ...
+
+
+@runtime_checkable
+class WorkspaceListQuery(Protocol):
+    """自分が入っているワークスペースの一覧（`/`）。範囲は取らない台帳。"""
+
+    def list_for(self, user_id: int) -> list[WorkspaceRow]:
+        """持ち主・編集者・チーム担当として入っているワークスペースを名前順に。
+
+        メンバーでないワークスペースは公開でも出さない（公開ワークスペースの一覧は作らない。2026-10-03 Q3）。
+        """
+        ...
+
+
+@runtime_checkable
+class WorkspaceManagementQuery(Protocol):
+    """1つのワークスペースのメンバーと招待（W4。メンバーの画面）と、削除の確認の件数。実装はワークスペースの id を
+    必須で受け取る。
+
+    読むのはそのワークスペースのメンバー（持ち主・編集者の行・実データのチームの担当）と招待、実データの件数と世界の台帳だけ。
+    """
+
+    def members(self) -> list[MemberRow]:
+        """持ち主 → 編集者 → チーム担当の順（同じ役割は名前順）。重なった行は上の役割だけ（`members_from_rows`）。"""
+        ...
+
+    def invitations(self, now: datetime) -> list[InvitationRow]:
+        """未使用で期限内の招待を、新しく発行した順に。期限切れは出さない（使えないので取り消す対象でもない）。"""
+        ...
+
+    def contents(self) -> WorkspaceContents:
+        """削除の確認に出す件数（実データのリーグ・チーム・選手・試合）と、残っているペナントの世界（世界の一覧と同じ、新しい順）。"""
+        ...
+
+
+@runtime_checkable
+class InvitationPreviewQuery(Protocol):
+    """招待のリンク（トークン）から、招待の中身を引く台帳（範囲は取らない。ワークスペースが決まる前に引く）。"""
+
+    def preview(self, token: str, user_id: int | None, now: datetime) -> InvitationPreview:
+        """使える招待の中身。無い・期限切れ・使えない（担当チームが消えた）は `InvalidInvitation`（同じ文言）。"""
+        ...
+
+
+@runtime_checkable
 class ChampionshipQuery(Protocol):
     """ペナントの日本一の記録（締めたシーズンのポストシーズンの優勝球団）の参照。球団名を添える。
 
@@ -414,6 +481,40 @@ class ChampionshipQuery(Protocol):
 
     def list_championships(self) -> list[ChampionshipRow]:
         """範囲の日本一の記録（古い順）。"""
+        ...
+
+
+@runtime_checkable
+class SetupQuery(Protocol):
+    """登録画面（リーグ・チーム・球場の作成・編集・削除。W3 #79）の参照。**実データの範囲だけ**。
+
+    一覧は行数によらず一定のクエリ数で読む（数は相関した副問い合わせで数え、多段の prefetch を使わない）。
+    消せない理由・所属リーグを変えられない理由は、DTO が件数から domain の規則で作る。
+    1行を引くもの（編集フォームの初期値）は、範囲の外の id なら `*NotFound`。
+    """
+
+    def leagues(self) -> list[LeagueSetupRow]:
+        """範囲のリーグを表示順に。"""
+        ...
+
+    def league(self, league_id: int) -> LeagueSetupRow:
+        """範囲の外は `LeagueNotFound`。"""
+        ...
+
+    def teams(self) -> list[TeamSetupRow]:
+        """範囲のチームを、リーグの表示順・チームの表示順に。"""
+        ...
+
+    def team(self, team_id: int) -> TeamSetupRow:
+        """範囲の外は `TeamNotFound`。"""
+        ...
+
+    def stadiums(self) -> list[StadiumSetupRow]:
+        """範囲（ワークスペース）の球場を名前の順に。"""
+        ...
+
+    def stadium(self, stadium_id: int) -> StadiumSetupRow:
+        """範囲の外は `StadiumNotFound`。"""
         ...
 
 

@@ -3,19 +3,22 @@
 ドメイン層は「永続化できる」ことだけを知り、それが Django ORM なのか
 他の手段なのかは知らない。実装は infrastructure 層に置く。
 
-**`TeamRepository` / `GameRepository` / `LeagueRepository` / `RatingsRepository` / `FixtureRepository` は、
-組み立てるときに `WorldScope` を必須で受け取る**（実装のコンストラクタの話で、このインターフェースには
-現れない）。読み出しはすべてその範囲に絞られ、範囲の外の id は「見つからない」になる。
-`WorldRepository` だけは世界そのものの台帳なので範囲を持たない。
+**`TeamRepository` / `GameRepository` / `LeagueRepository` / `StadiumRepository` / `RatingsRepository` /
+`FixtureRepository` は、組み立てるときに `WorldScope` を必須で受け取る**（実装のコンストラクタの話で、
+このインターフェースには現れない）。読み出しはすべてその範囲に絞られ、範囲の外の id は「見つからない」になる。
+`WorldRepository` だけは世界そのものの台帳なので、範囲の代わりにワークスペースを必須で受け取り、
+そのワークスペースの世界だけを読み書きする。
+`WorkspaceRepository`・`InvitationRepository`（W4）はワークスペースそのものの台帳なので、範囲もワークスペースも
+取らずに組み立てる（id・ダイジェストから引き、中のデータは読まない）。
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable, Collection, Sequence
-from datetime import date
+from datetime import date, datetime
 from typing import Protocol, runtime_checkable
 
-from .entities import Game, League, Team
+from .entities import Game, League, Stadium, Team
 from .pennant.awards import Award
 from .pennant.championship import Championship
 from .pennant.club_plan import ClubPlan
@@ -32,7 +35,8 @@ from .pennant.release import ReleasePlan
 from .pennant.schedule import Fixture
 from .pennant.staff import Appointment, StaffAssignment, StaffTenure
 from .pennant.ticket_price import ClubTicketPrice
-from .pennant.world import World
+from .pennant.world import World, WorldUsage
+from .workspace import Invitation, Workspace
 
 
 @runtime_checkable
@@ -80,6 +84,24 @@ class TeamRepository(Protocol):
 
         今の行と比べて変わった行だけを書く（保存した後の状態は、集約の全体を書き直したのと同じ）。
         集約が持っていない行は消さない。
+        範囲の中に同じ名前のチームがあれば `DuplicateName`、試合のあるチームの所属リーグを変えようとすれば
+        `LeagueChangeLocked`（規則は `setup.ensure_league_change_allowed`）で、どちらも何も書かない。
+        """
+        ...
+
+    def save_display_orders(self, teams: Sequence[Team]) -> None:
+        """渡したチームの表示順だけを書く（ほかの欄・ロスターには触れない。W3 T8）。
+
+        行数によらないクエリ数で書く（1行ずつ `save` すると、名前・リーグの検査と在籍の比較が行ごとに走る）。
+        範囲の外のチームが1つでもあれば `TeamNotFound` で、何も書かない。
+        """
+        ...
+
+    def delete(self, team_id: int) -> None:
+        """チームを消す（担当者の割り当ても外れる）。
+
+        範囲の外は `TeamNotFound`、在籍・主将の在任・試合があれば `NotDeletable`（理由は
+        `setup.team_deletion_blocker`）で、どちらも何も消さない。
         """
         ...
 
@@ -151,32 +173,85 @@ class LeagueRepository(Protocol):
     def find_all(self) -> list[League]: ...
 
     def save(self, league: League) -> League:
-        """リーグを保存する。新しいリーグは範囲の世界に属する形で作られる。"""
+        """リーグを保存する。新しいリーグは範囲の世界に属する形で作られる。
+
+        範囲の中に同じ名前のリーグがあれば `DuplicateName` で、何も書かない。
+        """
+        ...
+
+    def save_display_orders(self, leagues: Sequence[League]) -> None:
+        """渡したリーグの表示順だけを書く（ほかの欄には触れない。W3 T8）。行数によらないクエリ数で書く。
+
+        範囲の外のリーグが1つでもあれば `LeagueNotFound` で、何も書かない。
+        """
+        ...
+
+    def delete(self, league_id: int) -> None:
+        """リーグを消す。範囲の外は `LeagueNotFound`、チームがあれば `NotDeletable`（理由は
+        `setup.league_deletion_blocker`）で、どちらも何も消さない。
+        """
+        ...
+
+
+@runtime_checkable
+class StadiumRepository(Protocol):
+    """球場の永続化。球場は集約の外の単独のエンティティで、ワークスペースに直属する。
+
+    実装は**実データの範囲だけ**で組み立てる（ペナントの世界は、そのワークスペースの球場を共有する。
+    2026-10-25 決定）。範囲の外の球場の id は「見つからない」。
+    """
+
+    def find_by_id(self, stadium_id: int) -> Stadium:
+        """範囲の外（ほかのワークスペースの球場）は `StadiumNotFound`。"""
+        ...
+
+    def save(self, stadium: Stadium) -> Stadium:
+        """球場を保存する。新しい球場は範囲のワークスペースに属する。
+
+        範囲の外の球場は `StadiumNotFound`、ワークスペースの中に同じ名前の球場があれば `DuplicateName` で、
+        何も書かない。
+        """
+        ...
+
+    def delete(self, stadium_id: int) -> None:
+        """球場を消す。範囲の外は `StadiumNotFound`、本拠地にしているチーム（ペナントの世界の球団を含む）があれば
+        `NotDeletable`（理由は `setup.stadium_deletion_blocker`）で、どちらも何も消さない。
+        """
         ...
 
 
 @runtime_checkable
 class WorldRepository(Protocol):
-    """世界の台帳。世界そのものの出入りだけを扱い、範囲は持たない。"""
+    """世界の台帳。世界そのものの出入りだけを扱う。
+
+    実装はワークスペースを必須で受け取り、そのワークスペースの世界だけを読み書きする
+    （ほかのワークスペースの世界の id は、無い世界と同じ扱い）。
+    """
 
     def find_by_id(self, world_id: int) -> World:
-        """無ければ WorldNotFound。"""
+        """無ければ（ほかのワークスペースの世界でも）WorldNotFound。"""
         ...
 
     def find_all(self) -> list[World]:
-        """新しく作った世界から順に。"""
+        """このワークスペースの世界を、新しく作った世界から順に。"""
         ...
 
-    def count_by_owner(self, owner_id: int) -> int:
-        """そのユーザーがオーナーの世界の数。世界の数の上限の検査に使う（世界を組み立てずに数える）。"""
+    def usage(self) -> WorldUsage:
+        """このワークスペースの世界の使用量（世界の数と見込みの試合数の合計）。上限（`WorkspaceQuota`）の検査と一覧に使う。
+
+        作成者を問わず、作成者のいない世界も数える。ほかのワークスペースの世界は数えない。世界を組み立てずに数える。
+        """
         ...
 
     def save(self, world: World) -> World:
-        """世界を保存する。"""
+        """このワークスペースに世界を保存する。
+
+        ほかのワークスペースの世界は InvalidWorld、台帳に無い id は WorldNotFound（どちらも何も書かない）。
+        """
         ...
 
     def delete(self, world_id: int) -> None:
-        """世界と、その世界に属するリーグ・球団・選手・試合・能力をすべて消す。無ければ WorldNotFound。"""
+        """世界と、その世界に属するリーグ・球団・選手・試合・能力をすべて消す。無ければ（ほかのワークスペースの世界でも）WorldNotFound。"""
         ...
 
 
@@ -411,6 +486,73 @@ class ChampionshipRepository(Protocol):
 
         実データの範囲には書けない（InvalidWorld）。範囲の外の球団は書けない（InvalidChampionship）。
         """
+        ...
+
+
+@runtime_checkable
+class WorkspaceRepository(Protocol):
+    """ワークスペースそのものの台帳（W4。#80）。範囲を取らない（id・持ち主からワークスペースを引く）。
+
+    集約（`Workspace`）の名前・公開範囲・メンバー（編集者・チーム担当）を読み書きする。中のデータ（リーグ・試合など）は
+    読まない。担当の保存先は `Team.managers` の中間表のままで、触るのはこのワークスペースの実データのチームの行だけ。
+    例外は削除（`delete`）で、中のデータも消すが、そのワークスペースの範囲（`WorldScope.real(ws)`）で絞って消す。
+    """
+
+    def find_by_id(self, workspace_id: int) -> Workspace:
+        """無ければ `WorkspaceNotFound`。担当は、このワークスペースの実データのチームの担当だけを読む。"""
+        ...
+
+    def add(self, workspace: Workspace) -> Workspace:
+        """新しいワークスペースを保存し、id の付いたものを返す。id のあるものは `InvalidWorkspace`。"""
+        ...
+
+    def save(self, workspace: Workspace) -> None:
+        """名前・公開範囲・メンバーを集約の状態にする（持ち主と key は変えない）。無い id は `WorkspaceNotFound`。
+
+        担当チームがこのワークスペースの実データのチームでなければ `InvalidWorkspace`（何も書かない）。
+        """
+        ...
+
+    def count_owned_by(self, owner_id: int) -> int:
+        """その利用者が持ち主のワークスペースの数（上限の検査に使う。数えるだけ）。"""
+        ...
+
+    def delete(self, workspace_id: int) -> None:
+        """ワークスペースと、その実データ・メンバー・招待をすべて消す（1つのトランザクション）。
+
+        - 無い id は `WorkspaceNotFound`。
+        - ペナントの世界が1つでもあれば `NotDeletable`（理由は `workspace_deletion_blocker`）。
+        - ほかのワークスペース（の実データ・世界）にも在籍がある選手が1人でもいれば `InvalidWorkspace`。
+        - ほかのワークスペース（とその世界）の行が、消す行を空にできない外部キー（試合の相手など）で指していれば
+          `InvalidWorkspace`（本拠地・受け持つ球団・編成の抑えは空にして消す）。
+        どれも何も消さない。在籍の無い選手はどの範囲にも属さないので消さない（残る）。
+        """
+        ...
+
+
+@runtime_checkable
+class InvitationRepository(Protocol):
+    """招待の台帳（W4。#80）。範囲を取らない（招待はトークンのダイジェストから引く）。
+
+    取消・期限切れの掃除は、ワークスペースの id を引数で受け取り、そのワークスペースの招待だけを消す。
+    """
+
+    def add(self, invitation: Invitation) -> Invitation:
+        """招待を保存し、id の付いたものを返す。担当チームがそのワークスペースの実データのチームでなければ
+        `InvalidInvitation`（何も書かない）。
+        """
+        ...
+
+    def find_by_digest(self, token_digest: str) -> Invitation:
+        """ダイジェストの招待（期限切れも返す。期限は受諾のときに集約が見る）。無ければ `InvalidInvitation`。"""
+        ...
+
+    def delete(self, workspace_id: int, invitation_id: int) -> None:
+        """そのワークスペースの招待を1つ消す。無ければ（ほかのワークスペースの招待でも）`InvalidInvitation`。"""
+        ...
+
+    def delete_expired(self, workspace_id: int, now: datetime) -> int:
+        """そのワークスペースの期限切れの招待を消し、消した数を返す。"""
         ...
 
 

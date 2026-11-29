@@ -14,8 +14,6 @@
 from datetime import date
 from unittest import mock
 
-from django.urls import reverse
-
 from myapp.domain.exceptions import (
     InvalidContract,
     InvalidWorld,
@@ -27,7 +25,6 @@ from myapp.domain.exceptions import (
 )
 from myapp.domain.pennant.ratings import PlayerRatings
 from myapp.domain.pennant.reinforcement import MidseasonRegistration, RegistrationKind
-from myapp.domain.pennant.world import WorldScope
 from myapp.domain.simulation.ratings import PitcherRatings
 from myapp.domain.value_objects import AcquisitionRoute, ContractStatus, Position
 from myapp.infrastructure import orm_models
@@ -36,7 +33,6 @@ from myapp.infrastructure.repositories import (
     DjangoMidseasonRegistrationRepository,
     DjangoRatingsRepository,
     DjangoTeamRepository,
-    DjangoWorldRepository,
 )
 from myapp.presentation.club_input import REOPEN
 from myapp.presentation.views import (
@@ -45,13 +41,14 @@ from myapp.presentation.views import (
     build_pennant_season_service,
 )
 
+from ..helpers import default_workspace, real_scope, world_ledger, world_scope, ws_url
 from .test_pennant_advance import YEAR
 from .test_pennant_home import HomeCase
 from .test_pennant_offseason_screens import DECIDE_RELEASES, DECIDE_RETIREMENTS, ScreenCase
 
 
 def managed_team_id(world_id: int) -> int:
-    team_id = DjangoWorldRepository().find_by_id(world_id).managed_team_id
+    team_id = world_ledger().find_by_id(world_id).managed_team_id
     assert team_id is not None, "テストの世界には受け持つ球団がある"
     return team_id
 
@@ -74,7 +71,7 @@ def add_development(world_id: int, name: str, number: str, *, draft_year: int, y
         signed_as=ContractStatus.DEVELOPMENTAL.value,
         acquired_via=AcquisitionRoute.DEVELOPMENTAL_DRAFT.value,
     )
-    DjangoRatingsRepository(WorldScope.pennant(world_id)).add_all(
+    DjangoRatingsRepository(world_scope(world_id)).add_all(
         [PlayerRatings(player.id, year, PitcherRatings(value, value, value, 50))]
     )
     return player.id
@@ -96,12 +93,12 @@ class MidseasonCase(HomeCase):
     def setUpTestData(cls):
         super().setUpTestData()
         # 画面から作る世界と同じく、開幕年の日程まで作っておく（次の公式戦の日で窓を判定する）
-        build_pennant_season_service(cls.world_a).ensure_schedule()
+        build_pennant_season_service(world_scope(cls.world_a)).ensure_schedule()
         cls.rookie = add_development(cls.world_a, "育成一年", "150", draft_year=YEAR - 1, year=YEAR)
         cls.veteran = add_development(cls.world_a, "育成三年", "151", draft_year=YEAR - 3, year=YEAR)
 
     def club_url(self, tab: str | None = "development") -> str:
-        url = reverse("pennant_club", args=[self.world_a])
+        url = ws_url("pennant_club", self.world_a)
         return url if tab is None else f"{url}?tab={tab}"
 
     def post_promotion(self, player_id, *, expected: str | None = None):
@@ -115,7 +112,7 @@ class MidseasonCase(HomeCase):
         return orm_models.PlayerStint.objects.get(player_id=player_id)
 
     def registrations(self) -> list[MidseasonRegistration]:
-        return DjangoMidseasonRegistrationRepository(WorldScope.pennant(self.world_a)).find_by_team(
+        return DjangoMidseasonRegistrationRepository(world_scope(self.world_a)).find_by_team(
             managed_team_id(self.world_a)
         )
 
@@ -202,7 +199,7 @@ class PromotionTest(MidseasonCase):
         # 次の試合の候補に入る（育成は入らない）
         candidates = {
             player.player_id
-            for team in DjangoSimulationContextQuery(WorldScope.pennant(self.world_a)).teams()
+            for team in DjangoSimulationContextQuery(world_scope(self.world_a)).teams()
             for player in team.players
         }
         self.assertIn(self.rookie, candidates)
@@ -218,6 +215,18 @@ class PromotionTest(MidseasonCase):
         self.assertIn("/accounts/login/", response["Location"])
 
         self.client.force_login(self.other)
+        self.assertEqual(self.post_promotion(self.rookie).status_code, 403)
+        self.assertIsNone(self.stint(self.rookie).promoted_year)
+        self.assertEqual(self.registrations(), [])
+
+    def test_a_creator_who_lost_the_edit_right_only_reads(self):
+        """支配下の登録も世界の書き込み: 作成者で今もワークスペースの全体の編集権を持つ人だけ（W4 の決定1）。"""
+        orm_models.WorkspaceEditor.objects.filter(workspace=default_workspace(), user=self.owner).delete()
+        self.client.force_login(self.owner)
+
+        content = self.client.get(self.club_url()).content.decode()
+        self.assertEqual(content.count('data-testid="development-row"'), 2, "表は読める")
+        self.assertNotIn("支配下に登録</button>", content)
         self.assertEqual(self.post_promotion(self.rookie).status_code, 403)
         self.assertIsNone(self.stint(self.rookie).promoted_year)
         self.assertEqual(self.registrations(), [])
@@ -243,7 +252,7 @@ class PromotionTest(MidseasonCase):
 
     def test_after_july_the_registration_is_refused(self):
         self.move_the_schedule_past_july()
-        service = build_midseason_registration_service(self.world_a)
+        service = build_midseason_registration_service(world_scope(self.world_a))
 
         with self.assertRaisesRegex(ReinforcementClosed, "7月31日"):
             service.promote(self.rookie, expected_next_game_on=first_fixture_on(self.world_a))
@@ -256,13 +265,13 @@ class PromotionTest(MidseasonCase):
         fixtures.filter(date__lt=date(YEAR, 7, 31)).delete()
         # 7月31日に試合が無い日程なら、次の対戦を7月31日に動かす（次の公式戦が期限の日の世界を作る）
         fixtures.filter(date=first_fixture_on(self.world_a)).update(date=date(YEAR, 7, 31))
-        build_midseason_registration_service(self.world_a).promote(
+        build_midseason_registration_service(world_scope(self.world_a)).promote(
             self.rookie, expected_next_game_on=date(YEAR, 7, 31)
         )
         self.assertEqual(self.stint(self.rookie).promoted_year, YEAR)
 
     def test_a_registered_player_and_a_player_of_another_club_cannot_be_registered(self):
-        service = build_midseason_registration_service(self.world_a)
+        service = build_midseason_registration_service(world_scope(self.world_a))
         next_game = first_fixture_on(self.world_a)
         service.promote(self.rookie, expected_next_game_on=next_game)
 
@@ -281,16 +290,16 @@ class PromotionTest(MidseasonCase):
     def test_the_limit_refuses_the_registration(self):
         self.set_the_limit(23)
         with self.assertRaisesRegex(RegisteredPlayerLimitExceeded, "上限（23人）"):
-            build_midseason_registration_service(self.world_a).promote(
+            build_midseason_registration_service(world_scope(self.world_a)).promote(
                 self.rookie, expected_next_game_on=first_fixture_on(self.world_a)
             )
         self.assertIsNone(self.stint(self.rookie).promoted_year)
 
     def test_the_roster_signature_changes_with_a_promotion(self):
         """昇格は在籍の行を書き換えるだけなので、目印に昇格した在籍の数を足してある（締める処理が前後で比べる）。"""
-        teams = DjangoTeamRepository(WorldScope.pennant(self.world_a))
+        teams = DjangoTeamRepository(world_scope(self.world_a))
         before = teams.roster_signature()
-        build_midseason_registration_service(self.world_a).promote(
+        build_midseason_registration_service(world_scope(self.world_a)).promote(
             self.rookie, expected_next_game_on=first_fixture_on(self.world_a)
         )
         self.assertNotEqual(teams.roster_signature(), before)
@@ -298,13 +307,13 @@ class PromotionTest(MidseasonCase):
     def test_the_window_and_the_close_do_not_overlap(self):
         """窓の中（公式戦の対戦が残っている）では締められない。"""
         with self.assertRaises(SeasonNotFinished):
-            build_pennant_offseason_service(self.world_a).close_season()
+            build_pennant_offseason_service(world_scope(self.world_a)).close_season()
 
 
 class RegistrationRepositoryTest(MidseasonCase):
     def test_the_registration_year_must_match_the_promotion_year(self):
         """登録日の年と在籍の昇格の年は、書く前に照合する（同じ事実が2か所にある）。"""
-        repository = DjangoMidseasonRegistrationRepository(WorldScope.pennant(self.world_a))
+        repository = DjangoMidseasonRegistrationRepository(world_scope(self.world_a))
         with self.assertRaises(InvalidContract):
             repository.add(
                 MidseasonRegistration(
@@ -318,19 +327,19 @@ class RegistrationRepositoryTest(MidseasonCase):
             managed_team_id(self.world_a), self.rookie, date(YEAR, 5, 1), RegistrationKind.PROMOTION
         )
         with self.assertRaises(InvalidWorld):
-            DjangoMidseasonRegistrationRepository(WorldScope.real()).add(registration)
+            DjangoMidseasonRegistrationRepository(real_scope()).add(registration)
         with self.assertRaises(TeamNotFound):
-            DjangoMidseasonRegistrationRepository(WorldScope.pennant(self.world_b)).add(registration)
+            DjangoMidseasonRegistrationRepository(world_scope(self.world_b)).add(registration)
         with self.assertRaises(TeamNotFound):
-            DjangoMidseasonRegistrationRepository(WorldScope.pennant(self.world_b)).find_by_team(
+            DjangoMidseasonRegistrationRepository(world_scope(self.world_b)).find_by_team(
                 managed_team_id(self.world_a)
             )
 
     def test_deleting_the_world_deletes_the_registrations(self):
-        build_midseason_registration_service(self.world_a).promote(
+        build_midseason_registration_service(world_scope(self.world_a)).promote(
             self.rookie, expected_next_game_on=first_fixture_on(self.world_a)
         )
-        DjangoWorldRepository().delete(self.world_a)
+        world_ledger().delete(self.world_a)
         self.assertFalse(orm_models.PennantMidseasonRegistration.objects.exists())
 
 
@@ -343,31 +352,33 @@ class AfterTheSeasonTest(ScreenCase):
         prospect = add_development(self.world_a, "育成期末", "150", draft_year=YEAR - 1, year=YEAR)
         self.client.force_login(self.owner)
 
-        content = self.client.get(reverse("pennant_club", args=[self.world_a])).content.decode()
+        content = self.client.get(ws_url("pennant_club", self.world_a)).content.decode()
         self.assertIn("?tab=release", content)
         self.assertIn("?tab=development", content)
-        content = self.client.get(reverse("pennant_club", args=[self.world_a]) + "?tab=development").content.decode()
+        content = self.client.get(ws_url("pennant_club", self.world_a) + "?tab=development").content.decode()
         self.assertIn('id="club-development-plan"', content)
         self.assertNotIn("支配下に登録</button>", content)
         self.assertNotIn('data-testid="development-row"', content)
         with self.assertRaises(ReinforcementClosed):
-            build_midseason_registration_service(self.world_a).promote(prospect, expected_next_game_on=None)
+            build_midseason_registration_service(world_scope(self.world_a)).promote(
+                prospect, expected_next_game_on=None
+            )
 
     def test_after_the_close_the_window_opens_and_a_midseason_promotion_is_not_an_offseason_promotion(self):
         """締めた後（翌年の開幕前）は窓の中。期中に上げた選手は、昇格の年が翌年でもオフの結果の昇格に載せない。"""
         prospect = add_development(self.world_a, "育成期中", "150", draft_year=YEAR - 1, year=YEAR, value=10)
         with mock.patch(DECIDE_RETIREMENTS, return_value=()), mock.patch(DECIDE_RELEASES, return_value=()):
-            build_pennant_offseason_service(self.world_a).close_season(expected_year=YEAR)
+            build_pennant_offseason_service(world_scope(self.world_a)).close_season(expected_year=YEAR)
         self.assertIsNone(self.stint_of(prospect).promoted_year, "見込みの低い育成はオフに上がらない")
 
-        service = build_midseason_registration_service(self.world_a)
+        service = build_midseason_registration_service(world_scope(self.world_a))
         self.assertTrue(service.is_open())
         opening = first_fixture_on(self.world_a)
         self.assertEqual(opening.year, YEAR + 1)
         service.promote(prospect, expected_next_game_on=opening)
 
         self.assertEqual(self.stint_of(prospect).promoted_year, YEAR + 1)
-        facts = DjangoOffseasonQuery(WorldScope.pennant(self.world_a)).facts(YEAR)
+        facts = DjangoOffseasonQuery(world_scope(self.world_a)).facts(YEAR)
         self.assertNotIn(prospect, {fact.player_id for fact in facts.promoted})
 
     @staticmethod

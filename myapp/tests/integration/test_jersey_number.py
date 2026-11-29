@@ -9,28 +9,24 @@ from django.contrib.auth.models import User
 from django.db import connection
 from django.db.migrations.executor import MigrationExecutor
 from django.test import TransactionTestCase
-from django.urls import reverse
 
-from myapp.domain.pennant.world import WorldScope
 from myapp.domain.value_objects import JerseyNumber, Position, RosterLimits
 from myapp.infrastructure import orm_models
 from myapp.infrastructure.repositories import DjangoTeamRepository
 
-from ..helpers import TEST_YEAR, login_as_manager
+from ..helpers import TEST_YEAR, login_as_manager, real_scope, ws_url
 from .base import BaseCase
-
-REAL = WorldScope.real()
 
 
 class JerseyNumberRoundTripTest(BaseCase):
     def test_double_zero_and_zero_survive_the_round_trip(self):
-        repo = DjangoTeamRepository(REAL)
+        repo = DjangoTeamRepository(real_scope())
         team = repo.find_by_id(self.team.id)
         zero = team.add_player("零", JerseyNumber("0"), Position.INFIELDER, limits=RosterLimits.UNLIMITED)
         double_zero = team.add_player("双零", JerseyNumber("00"), Position.PITCHER, limits=RosterLimits.UNLIMITED)
         repo.save(team)
 
-        saved = DjangoTeamRepository(REAL).find_by_id(self.team.id)
+        saved = DjangoTeamRepository(real_scope()).find_by_id(self.team.id)
 
         self.assertEqual(saved.find_player(zero.id).number.value, "0")
         self.assertEqual(saved.find_player(double_zero.id).number.value, "00")
@@ -50,7 +46,7 @@ class JerseyNumberRoundTripTest(BaseCase):
                 from_year=TEST_YEAR,
             )
 
-        saved = DjangoTeamRepository(REAL).find_by_id(self.team.id)
+        saved = DjangoTeamRepository(real_scope()).find_by_id(self.team.id)
 
         self.assertEqual([p.number.value for p in saved.players], ["00", "0", "1", "2", "10", "100"])
 
@@ -64,7 +60,7 @@ class JerseyNumberRoundTripTest(BaseCase):
 class JerseyNumberScreenTest(BaseCase):
     def setUp(self):
         super().setUp()
-        self.url = reverse("player_list", args=[self.team.id])
+        self.url = ws_url("player_list", self.team.id)
         login_as_manager(self.client, self.team, username="editor")
 
     def test_registering_with_double_zero(self):
@@ -103,7 +99,7 @@ class JerseyNumberScreenTest(BaseCase):
         player = self.roster.register_player(self.team.id, "山田", 10, "内野手", from_year=TEST_YEAR)
 
         self.client.post(
-            reverse("player_edit", args=[self.team.id, player.id]),
+            ws_url("player_edit", self.team.id, player.id),
             {"name": "山田", "number": "00", "position": "内野手"},
         )
 
@@ -113,7 +109,7 @@ class JerseyNumberScreenTest(BaseCase):
         developmental = self.roster.register_player(self.team.id, "育成", 120, "投手", "育成", from_year=TEST_YEAR)
 
         self.client.post(
-            reverse("player_edit", args=[self.team.id, developmental.id]),
+            ws_url("player_edit", self.team.id, developmental.id),
             {"promote": "1", "promote_number": "00"},
         )
 
@@ -183,6 +179,8 @@ class MigrationToTextTest(TransactionTestCase):
 
     def test_existing_integers_become_text_and_double_zero_stays_possible(self):
         old = self._migrate(self.BEFORE)
+        # tearDown で最新まで進めるとき、リーグがあるので 0075（既定のワークスペース）が持ち主を要求する
+        old.get_model("auth", "User").objects.create(username="admin", is_superuser=True)
         league = old.get_model("myapp", "League").objects.create(name="旧リーグ")
         team = old.get_model("myapp", "Team").objects.create(league=league, name="旧チーム")
         player = old.get_model("myapp", "Player").objects.create(name="旧選手", position="内野手")

@@ -69,7 +69,8 @@ from myapp.domain.value_objects import (
     Season,
 )
 from myapp.infrastructure.repositories import FOREIGN_RULE_FIELDS, foreign_rules_from
-from myapp.infrastructure.scoping import StageFilter, games_in, leagues_in, world_condition
+from myapp.infrastructure.scoping import StageFilter, games_in, home_stadium_in, leagues_in, teams_in, world_condition
+from myapp.management.workspaces import add_workspace_argument, real_scope_for_key
 from myapp.models import (
     Game,
     GameBattingLine,
@@ -80,7 +81,6 @@ from myapp.models import (
     GamePlateAppearance,
     GameRunnerAdvance,
     PlayerStint,
-    Team,
 )
 
 # --- 現実的な数値に寄せるための調整値 ---
@@ -342,6 +342,7 @@ class Command(BaseCommand):
     help = "各リーグに仮想の試合データを投入する（順位表・タイトルなどの確認用）"
 
     def add_arguments(self, parser):
+        add_workspace_argument(parser, help="投入・補正するワークスペースの key（必須）")
         parser.add_argument("--seed", type=int, default=None, help="乱数シード（再現用）")
         parser.add_argument("--year", type=int, default=date.today().year, help="投入するシーズン（西暦）")
         parser.add_argument(
@@ -357,7 +358,15 @@ class Command(BaseCommand):
             help="指定シーズンの既存の試合を削除してから投入する（既定は中止する）",
         )
 
+    def _real_scope(self) -> WorldScope:
+        """投入・補正の対象（`--workspace` の実データだけ。ほかのワークスペースとペナントの世界には触れない）。
+
+        `handle` の最初に1回だけ決めて覚える。
+        """
+        return self._scope
+
     def handle(self, *args, **options):
+        self._scope = real_scope_for_key(options["workspace"])
         self.rng = np.random.default_rng(options["seed"])
         # 時刻と観客数の乱数は、打席を進める `self.rng` とは別の列にする（同じ列から引くと、
         # 以降の試合の中身がすべてずれる）。`--seed` があればそこから派生させ、再現できるようにする
@@ -371,7 +380,7 @@ class Command(BaseCommand):
             raise CommandError("--games-per-pair は1以上を指定してください。")
 
         # 対象は実データだけ。ペナントの世界の試合は、--replace でも消さない
-        existing = games_in(WorldScope.real(), stages=StageFilter.ALL_STAGES).filter(year=year)
+        existing = games_in(self._real_scope(), stages=StageFilter.ALL_STAGES).filter(year=year)
         if existing.exists() and not options["replace"]:
             raise CommandError(
                 f"{year}年の試合が既に {existing.count()} 件あります。"
@@ -424,7 +433,7 @@ class Command(BaseCommand):
         """
         rosters = defaultdict(lambda: {"batters": [], "pitchers": [], "foreign": set()})
         stints = PlayerStint.objects.filter(
-            world_condition("team__league", WorldScope.real()), from_year__lte=year
+            world_condition("team__league", self._real_scope()), from_year__lte=year
         ).select_related("player", "team")
         for stint in stints:
             if stint.to_year is not None and stint.to_year < year:
@@ -551,7 +560,7 @@ class Command(BaseCommand):
     def _schedule(self, year, per_pair, rosters):
         """組み合わせと試合日だけを決める。試合の中身はまだ作らない。"""
         schedule = []
-        for league in leagues_in(WorldScope.real()).prefetch_related("teams"):
+        for league in leagues_in(self._real_scope()).prefetch_related("teams"):
             teams = [
                 team for team in league.teams.all() if rosters[team.id]["batters"] and rosters[team.id]["pitchers"]
             ]
@@ -594,11 +603,14 @@ class Command(BaseCommand):
         # 先発の順番はチームごとに持ち回る（ローテーション）
         starts = defaultdict(int)
         buffered = []
-        # 本拠地の収容人数は球団ごとに最初に1回まとめて引く（試合ごとに引くと N+1 になる）
+        # 本拠地の収容人数は球団ごとに最初に1回まとめて引く（試合ごとに引くと N+1 になる）。
+        # 球団も球場も投入の範囲で引く
+        scope = self._real_scope()
         capacities = dict(
-            Team.objects.filter(id__in={card["home"].id for card in schedule}).values_list(
-                "id", "home_stadium__capacity"
-            )
+            teams_in(scope)
+            .filter(id__in={card["home"].id for card in schedule})
+            .annotate(stadium=home_stadium_in(scope))
+            .values_list("id", "stadium__capacity")
         )
         for card in schedule:
             record = self._play(card, rosters, starts)

@@ -15,10 +15,10 @@ from django.urls import reverse
 from myapp.domain.exceptions import AlreadyAdvanced, PostseasonFormatLocked, PostseasonNotFinished
 from myapp.domain.pennant.postseason import PostseasonFormat
 from myapp.domain.pennant.schedule import AdvanceTarget
-from myapp.domain.pennant.world import MAX_SEASONS_PER_WORLD, WorldScope
+from myapp.domain.pennant.world import MAX_SEASONS_PER_WORLD
 from myapp.domain.value_objects import GameStage, InningsPitched
 from myapp.infrastructure import orm_models
-from myapp.infrastructure.repositories import DjangoFixtureRepository, DjangoWorldRepository
+from myapp.infrastructure.repositories import DjangoFixtureRepository
 from myapp.presentation.views import (
     build_pennant_offseason_service,
     build_pennant_postseason_service,
@@ -26,6 +26,7 @@ from myapp.presentation.views import (
     build_pennant_settings_service,
 )
 
+from ..helpers import make_editor, world_ledger, world_scope, ws_url
 from .world_case import YEAR, PostseasonWorldCase
 
 DECIDE_RETIREMENTS = "myapp.domain.pennant.offseason.decide_retirements"
@@ -42,35 +43,35 @@ class SettingsCase(PostseasonWorldCase):
     @classmethod
     def setUpTestData(cls):
         super().setUpTestData()
-        cls.owner = User.objects.create_user("gm", password="x")
+        cls.owner = make_editor(User.objects.create_user("gm", password="x"))
         orm_models.PennantWorld.objects.filter(id__in=[cls.npb_world, cls.none_world]).update(owner_id=cls.owner.id)
 
     def settings_page(self, world_id=None):
-        return self.client.get(reverse("pennant_settings", args=[world_id or self.npb_world]))
+        return self.client.get(ws_url("pennant_settings", world_id or self.npb_world))
 
     def post_format(self, postseason_format: str, world_id=None):
         return self.client.post(
-            reverse("pennant_settings", args=[world_id or self.npb_world]), {"postseason_format": postseason_format}
+            ws_url("pennant_settings", world_id or self.npb_world), {"postseason_format": postseason_format}
         )
 
     @staticmethod
     def format_of(world_id) -> PostseasonFormat:
-        return DjangoWorldRepository().find_by_id(world_id).postseason_format
+        return world_ledger().find_by_id(world_id).postseason_format
 
     def close(self, world_id, year):
         with mock.patch(DECIDE_RETIREMENTS, return_value=()):
-            build_pennant_offseason_service(world_id).close_season(expected_year=year)
+            build_pennant_offseason_service(world_scope(world_id)).close_season(expected_year=year)
 
     def finish_regular_season(self, world_id):
         """締めた後の翌年を1週間だけ進め、残りの対戦を消して公式戦を終えた状態にする（土台と同じやり方）。"""
-        build_pennant_season_service(world_id).advance(AdvanceTarget.WEEK)
-        fixtures = DjangoFixtureRepository(WorldScope.pennant(world_id))
+        build_pennant_season_service(world_scope(world_id)).advance(AdvanceTarget.WEEK)
+        fixtures = DjangoFixtureRepository(world_scope(world_id))
         fixtures.remove(fixtures.find_all())
 
     def bracket_page(self, world_id, year=None):
         if year is None:
-            return self.client.get(reverse("pennant_postseason", args=[world_id]))
-        return self.client.get(reverse("pennant_postseason_by_year", args=[world_id, year]))
+            return self.client.get(ws_url("pennant_postseason", world_id))
+        return self.client.get(ws_url("pennant_postseason_by_year", world_id, year))
 
 
 class SettingsPageTest(SettingsCase):
@@ -108,26 +109,24 @@ class SettingsPageTest(SettingsCase):
 
     def test_the_owner_changes_the_format_before_the_postseason_starts(self):
         self.client.force_login(self.owner)
-        home = self.client.get(reverse("pennant_world", args=[self.npb_world])).content.decode()
-        self.assertIn(reverse("pennant_settings", args=[self.npb_world]), home)
+        home = self.client.get(ws_url("pennant_world", self.npb_world)).content.decode()
+        self.assertIn(ws_url("pennant_settings", self.npb_world), home)
         self.assertIn('id="postseason"', home)
 
         response = self.post_format("NONE")
 
-        self.assertRedirects(
-            response, reverse("pennant_settings", args=[self.npb_world]), fetch_redirect_response=False
-        )
+        self.assertRedirects(response, ws_url("pennant_settings", self.npb_world), fetch_redirect_response=False)
         self.assertIs(self.format_of(self.npb_world), PostseasonFormat.NONE)
         self.assertContains(self.client.get(response["Location"]), "ポストシーズンの方式を「なし」にしました。")
         # ポストシーズンの試合が無い世界は、カードも世界バーのリンクも消え、そのまま締められる
-        home = self.client.get(reverse("pennant_world", args=[self.npb_world])).content.decode()
+        home = self.client.get(ws_url("pennant_world", self.npb_world)).content.decode()
         self.assertNotIn('id="postseason"', home)
-        self.assertNotIn(reverse("pennant_postseason", args=[self.npb_world]), home)
+        self.assertNotIn(ws_url("pennant_postseason", self.npb_world), home)
         self.assertIn('id="season-close"', home)
 
     def test_the_settings_link_is_only_for_the_owner(self):
-        url = reverse("pennant_settings", args=[self.npb_world])
-        self.assertNotIn(url, self.client.get(reverse("pennant_world", args=[self.npb_world])).content.decode())
+        url = ws_url("pennant_settings", self.npb_world)
+        self.assertNotIn(url, self.client.get(ws_url("pennant_world", self.npb_world)).content.decode())
 
     def test_the_same_format_changes_nothing_and_a_bad_value_is_refused(self):
         self.client.force_login(self.owner)
@@ -153,7 +152,9 @@ class SettingsPageTest(SettingsCase):
         self.assertContains(self.client.get(response["Location"]), "今年のポストシーズンが始まっているので")
         self.assertIs(self.format_of(self.npb_world), PostseasonFormat.NPB)
         with self.assertRaises(PostseasonFormatLocked):
-            build_pennant_settings_service(self.npb_world).change_postseason_format(PostseasonFormat.CHAMPIONS)
+            build_pennant_settings_service(world_scope(self.npb_world)).change_postseason_format(
+                PostseasonFormat.CHAMPIONS
+            )
 
     def test_after_closing_the_season_the_format_can_change(self):
         self.advance(self.npb_world, AdvanceTarget.POSTSEASON_END)
@@ -188,11 +189,11 @@ class SettingsPageTest(SettingsCase):
 class FormatChangeWhileAdvancingTest(SettingsCase):
     def test_a_format_changed_while_computing_writes_no_games(self):
         """進める計算の間に方式が「なし」に変わったら、書かずに AlreadyAdvanced（古い方式の試合を書かない）。"""
-        service = build_pennant_postseason_service(self.npb_world)
+        service = build_pennant_postseason_service(world_scope(self.npb_world))
         atomic = service._atomic
 
         def racing():
-            build_pennant_settings_service(self.npb_world).change_postseason_format(PostseasonFormat.NONE)
+            build_pennant_settings_service(world_scope(self.npb_world)).change_postseason_format(PostseasonFormat.NONE)
             return atomic()
 
         service._atomic = racing
@@ -204,11 +205,11 @@ class FormatChangeWhileAdvancingTest(SettingsCase):
 
     def test_a_format_changed_while_closing_closes_nothing(self):
         """「なし」の世界を締める計算の間に方式を NPB に変えたら、締めずに PostseasonNotFinished。"""
-        service = build_pennant_offseason_service(self.none_world)
+        service = build_pennant_offseason_service(world_scope(self.none_world))
         atomic = service._atomic
 
         def racing():
-            build_pennant_settings_service(self.none_world).change_postseason_format(PostseasonFormat.NPB)
+            build_pennant_settings_service(world_scope(self.none_world)).change_postseason_format(PostseasonFormat.NPB)
             return atomic()
 
         service._atomic = racing
@@ -216,7 +217,7 @@ class FormatChangeWhileAdvancingTest(SettingsCase):
             service.close_season(expected_year=YEAR)
 
         self.assertFalse(orm_models.PennantPlayerRatings.objects.filter(year=YEAR + 1).exists())
-        self.assertFalse(build_pennant_offseason_service(self.none_world).close_option().can_close)
+        self.assertFalse(build_pennant_offseason_service(world_scope(self.none_world)).close_option().can_close)
 
 
 class PastYearsKeepTheirFormatTest(SettingsCase):
@@ -227,11 +228,11 @@ class PastYearsKeepTheirFormatTest(SettingsCase):
         first = self.bracket_page(world, YEAR).context["postseason"]
         self.close(world, YEAR)
 
-        build_pennant_settings_service(world).change_postseason_format(PostseasonFormat.CHAMPIONS)
+        build_pennant_settings_service(world_scope(world)).change_postseason_format(PostseasonFormat.CHAMPIONS)
         self.finish_regular_season(world)
         self.advance(world, AdvanceTarget.POSTSEASON_END)
         self.close(world, YEAR + 1)
-        build_pennant_settings_service(world).change_postseason_format(PostseasonFormat.NONE)
+        build_pennant_settings_service(world_scope(world)).change_postseason_format(PostseasonFormat.NONE)
 
         again = self.bracket_page(world, YEAR).context["postseason"]
         self.assertEqual(again.format_label, NPB_LABEL)
@@ -246,22 +247,22 @@ class PastYearsKeepTheirFormatTest(SettingsCase):
 
         # いまの方式が「なし」でも、過去の年の表と個人成績・世界バーのリンク・試合詳細のリンクは出る
         self.assertEqual(self.bracket_page(world).context["postseason"].year, YEAR + 1)
-        standings = self.client.get(reverse("pennant_standings", args=[world])).content.decode()
-        self.assertIn(reverse("pennant_postseason", args=[world]), standings)
-        self.assertEqual(self.client.get(reverse("pennant_postseason_stats", args=[world, YEAR])).status_code, 200)
+        standings = self.client.get(ws_url("pennant_standings", world)).content.decode()
+        self.assertIn(ws_url("pennant_postseason", world), standings)
+        self.assertEqual(self.client.get(ws_url("pennant_postseason_stats", world, YEAR)).status_code, 200)
         game = self.postseason_games(world).first()
-        detail = self.client.get(reverse("pennant_game_detail", args=[world, game.id])).content.decode()
-        self.assertIn(reverse("pennant_postseason_by_year", args=[world, YEAR]), detail)
+        detail = self.client.get(ws_url("pennant_game_detail", world, game.id)).content.decode()
+        self.assertIn(ws_url("pennant_postseason_by_year", world, YEAR), detail)
 
 
 class PostseasonStatsTest(SettingsCase):
     @classmethod
     def setUpTestData(cls):
         super().setUpTestData()
-        build_pennant_postseason_service(cls.npb_world).advance(AdvanceTarget.POSTSEASON_END)
+        build_pennant_postseason_service(world_scope(cls.npb_world)).advance(AdvanceTarget.POSTSEASON_END)
 
     def stats(self, query="", year=YEAR, world_id=None):
-        url = reverse("pennant_postseason_stats", args=[world_id or self.npb_world, year])
+        url = ws_url("pennant_postseason_stats", world_id or self.npb_world, year)
         return self.client.get(url + query)
 
     def postseason_lines(self, model):
@@ -350,15 +351,15 @@ class PostseasonStatsTest(SettingsCase):
 
     def test_the_tabs_link_the_bracket_and_the_stats(self):
         bracket = self.bracket_page(self.npb_world, YEAR).content.decode()
-        self.assertIn(reverse("pennant_postseason_stats", args=[self.npb_world, YEAR]), bracket)
+        self.assertIn(ws_url("pennant_postseason_stats", self.npb_world, YEAR), bracket)
         stats = self.stats().content.decode()
-        self.assertIn(reverse("pennant_postseason_by_year", args=[self.npb_world, YEAR]), stats)
+        self.assertIn(ws_url("pennant_postseason_by_year", self.npb_world, YEAR), stats)
         self.assertIn('data-testid="postseason-stats"', stats)
 
 
 class PostseasonStatsBeforeStartTest(SettingsCase):
     def test_before_the_postseason_starts_the_table_is_empty(self):
-        response = self.client.get(reverse("pennant_postseason_stats", args=[self.npb_world, YEAR]))
+        response = self.client.get(ws_url("pennant_postseason_stats", self.npb_world, YEAR))
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.context["players"], [])

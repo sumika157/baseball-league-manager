@@ -15,12 +15,9 @@
 
 from __future__ import annotations
 
-from django.urls import reverse
-
 from myapp.domain.exceptions import InvalidDraftAction, InvalidWorld
 from myapp.domain.pennant.draft_lottery import DraftLotteryRecord
 from myapp.domain.pennant.draft_order import DraftOrderRule
-from myapp.domain.pennant.world import WorldScope
 from myapp.infrastructure import orm_models
 from myapp.infrastructure.queries import DjangoOffseasonQuery
 from myapp.infrastructure.repositories import DjangoDraftLotteryRepository, DjangoDraftRepository
@@ -30,6 +27,7 @@ from myapp.presentation.views import (
     build_pennant_world_service,
 )
 
+from ..helpers import real_scope, world_scope, ws_url
 from .world_case import YEAR, PostseasonWorldCase
 
 
@@ -42,10 +40,10 @@ class LotteryCase(PostseasonWorldCase):
         )
 
     def close(self):
-        return build_pennant_offseason_service(self.none_world).close_season(expected_year=YEAR)
+        return build_pennant_offseason_service(world_scope(self.none_world)).close_season(expected_year=YEAR)
 
     def facts(self):
-        return DjangoOffseasonQuery(WorldScope.pennant(self.none_world)).facts(YEAR)
+        return DjangoOffseasonQuery(world_scope(self.none_world)).facts(YEAR)
 
     def assert_records_point_to_the_winners_picks(self, facts) -> None:
         """どの記録も、その年の指名で入団した新人を指し、当たった球団（新人の球団）は入札した球団に含まれる。"""
@@ -80,7 +78,7 @@ class CloseWritesLotteriesTest(LotteryCase):
         """GM が開いた会議の抽選（当たった球団・指名した候補・入札した球団）が、そのまま記録になる。
 
         会議の記録は消える。"""
-        service = build_pennant_draft_service(self.none_world)
+        service = build_pennant_draft_service(world_scope(self.none_world))
         started = service.start(expected_year=YEAR)
         finished = service.auto_complete(expected_year=YEAR, expected_seq=started.last_seq)
         expected = sorted(
@@ -93,7 +91,7 @@ class CloseWritesLotteriesTest(LotteryCase):
         self.close()
 
         facts = self.facts()
-        self.assertIsNone(DjangoDraftRepository(WorldScope.pennant(self.none_world)).last_seq(YEAR))
+        self.assertIsNone(DjangoDraftRepository(world_scope(self.none_world)).last_seq(YEAR))
         rookies = {fact.player_id: fact for fact in facts.rookies}
         names = {team.id: team.name for team in facts.teams}
         recorded = sorted(
@@ -110,7 +108,7 @@ class CloseWritesLotteriesTest(LotteryCase):
         self.close()
         self.assertTrue(orm_models.PennantDraftLotteryBid.objects.exists())
 
-        build_pennant_world_service().delete_world(self.none_world)
+        build_pennant_world_service(real_scope()).delete_world(self.none_world)
 
         self.assertFalse(orm_models.PennantDraftLottery.objects.exists())
         self.assertFalse(orm_models.PennantDraftLotteryBid.objects.exists())
@@ -119,7 +117,7 @@ class CloseWritesLotteriesTest(LotteryCase):
 class LotteryRepositoryTest(LotteryCase):
     def setUp(self):
         super().setUp()
-        scope = WorldScope.pennant(self.none_world)
+        scope = world_scope(self.none_world)
         team_ids = list(orm_models.Team.objects.filter(league__world_id=self.none_world).values_list("id", flat=True))
         self.teams = team_ids[:2]
         self.player_id = (
@@ -140,7 +138,7 @@ class LotteryRepositoryTest(LotteryCase):
 
     def test_refuses_the_real_scope_outside_rows_and_a_second_record(self):
         with self.assertRaises(InvalidWorld):
-            DjangoDraftLotteryRepository(WorldScope.real()).add_all([self.record()])
+            DjangoDraftLotteryRepository(real_scope()).add_all([self.record()])
         npb_team = orm_models.Team.objects.filter(league__world_id=self.npb_world).values_list("id", flat=True).first()
         with self.assertRaises(InvalidDraftAction):
             self.repository.add_all([self.record(bidder_ids=(self.teams[0], npb_team))])
@@ -156,10 +154,10 @@ class OffseasonBoardTest(LotteryCase):
     @classmethod
     def setUpTestData(cls):
         super().setUpTestData()
-        build_pennant_offseason_service(cls.none_world).close_season(expected_year=YEAR)
+        build_pennant_offseason_service(world_scope(cls.none_world)).close_season(expected_year=YEAR)
 
     def offseason_url(self, league_id: int | None = None) -> str:
-        url = reverse("pennant_offseason", args=[self.none_world, YEAR])
+        url = ws_url("pennant_offseason", self.none_world, YEAR)
         return url if league_id is None else f"{url}?league={league_id}"
 
     def test_the_board_lays_out_the_selected_leagues_picks_by_round_and_club(self):

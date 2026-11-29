@@ -14,7 +14,6 @@ from io import StringIO
 from unittest import mock
 
 from django.core.management import CommandError, call_command
-from django.urls import reverse
 
 from myapp.application.league_view import LeagueViewService
 from myapp.application.pennant_awards import derive_award_rows
@@ -23,7 +22,6 @@ from myapp.domain.pennant.awards import Award
 from myapp.domain.pennant.offseason import plan_offseason
 from myapp.domain.pennant.schedule import AdvanceTarget
 from myapp.domain.pennant.season import is_season_closed, unclosed_completed_year
-from myapp.domain.pennant.world import WorldScope
 from myapp.infrastructure import orm_models
 from myapp.infrastructure.queries import DjangoAwardQuery, DjangoOffseasonQuery
 from myapp.infrastructure.repositories import DjangoAwardRepository, DjangoGameRepository
@@ -33,9 +31,9 @@ from myapp.presentation.views import (
     build_pennant_season_service,
     build_pennant_world_service,
     build_pennant_world_view,
-    build_world_league_view_service,
 )
 
+from ..helpers import build_league_view_service, real_scope, world_scope, ws_url
 from .test_pennant_advance import YEAR
 from .test_pennant_home import HomeCase
 
@@ -69,20 +67,22 @@ class ClosedYearCase(HomeCase):
     def setUpTestData(cls):
         super().setUpTestData()
         cls.league_id = orm_models.League.objects.get(world_id=cls.world_a).id
-        build_pennant_season_service(cls.world_a).advance(AdvanceTarget.SEASON_END)
-        cls.derived_before = derive_award_rows(build_world_league_view_service(cls.world_a), YEAR, cls.league_id)
+        build_pennant_season_service(world_scope(cls.world_a)).advance(AdvanceTarget.SEASON_END)
+        cls.derived_before = derive_award_rows(
+            build_league_view_service(world_scope(cls.world_a)), YEAR, cls.league_id
+        )
         cls.games_before = year_games(cls.world_a, YEAR)
-        build_pennant_offseason_service(cls.world_a).close_season()
-        build_pennant_season_service(cls.world_a).advance(AdvanceTarget.SEASON_END)
+        build_pennant_offseason_service(world_scope(cls.world_a)).close_season()
+        build_pennant_season_service(world_scope(cls.world_a)).advance(AdvanceTarget.SEASON_END)
 
     def saved(self, world_id=None) -> list:
-        return DjangoAwardQuery(WorldScope.pennant(world_id or self.world_a)).list_awards()
+        return DjangoAwardQuery(world_scope(world_id or self.world_a)).list_awards()
 
     def context(self):
-        return build_pennant_world_view().get_context(self.world_a)
+        return build_pennant_world_view(real_scope().workspace_id).get_context(self.world_a)
 
     def player_url(self, row, world_id=None) -> str:
-        return reverse("pennant_player_detail", args=[world_id or self.world_a, row.team_id, row.player_id])
+        return ws_url("pennant_player_detail", world_id or self.world_a, row.team_id, row.player_id)
 
 
 class SavedAwardsTest(ClosedYearCase):
@@ -92,7 +92,9 @@ class SavedAwardsTest(ClosedYearCase):
 
     def test_tied_leaders_are_all_saved(self):
         """同率の1位は全員が受賞者（タイトルの画面の1位と同じ。上位で切らない）。"""
-        titles = build_world_league_view_service(self.world_a).get_league_titles(self.league_id, YEAR, leaders=None)
+        titles = build_league_view_service(world_scope(self.world_a)).get_league_titles(
+            self.league_id, YEAR, leaders=None
+        )
         expected = {(d.key, e.player_id) for d in titles.departments for e in d.entries or [] if e.rank == 1}
         self.assertEqual({(row.title.value, row.player_id) for row in self.saved()}, expected)
         ties = Counter((row.title, row.year) for row in self.saved())
@@ -102,7 +104,7 @@ class SavedAwardsTest(ClosedYearCase):
         """締めた年の試合は、締めた後も次のシーズンを回した後も変わらない。だから導き直しても表彰と同じ。"""
         self.assertEqual(year_games(self.world_a, YEAR), self.games_before)
         self.assertEqual(
-            derive_award_rows(build_world_league_view_service(self.world_a), YEAR, self.league_id), self.saved()
+            derive_award_rows(build_league_view_service(world_scope(self.world_a)), YEAR, self.league_id), self.saved()
         )
 
     def test_the_unclosed_year_is_not_saved(self):
@@ -116,12 +118,12 @@ class SavedAwardsTest(ClosedYearCase):
                 year=year, start_year=YEAR, next_year_ratings_exist=offseason.has_ratings(year + 1)
             )
 
-        offseason = DjangoOffseasonQuery(WorldScope.pennant(self.world_a))
+        offseason = DjangoOffseasonQuery(world_scope(self.world_a))
         context = self.context()
         self.assertEqual(unclosed_completed_year(phase=context.phase, current_year=context.season_year), YEAR + 1)
         self.assertEqual((closed(YEAR), closed(YEAR + 1)), (True, False))
 
-        build_pennant_offseason_service(self.world_a).close_season()
+        build_pennant_offseason_service(world_scope(self.world_a)).close_season()
 
         context = self.context()
         self.assertIsNone(unclosed_completed_year(phase=context.phase, current_year=context.season_year))
@@ -131,7 +133,7 @@ class SavedAwardsTest(ClosedYearCase):
         before = orm_models.PennantAward.objects.count()
 
         with self.assertRaises(AlreadyClosed):
-            build_pennant_offseason_service(self.world_a).close_season(expected_year=YEAR)
+            build_pennant_offseason_service(world_scope(self.world_a)).close_season(expected_year=YEAR)
 
         self.assertEqual(orm_models.PennantAward.objects.count(), before)
 
@@ -143,7 +145,7 @@ class SavedAwardsTest(ClosedYearCase):
             mock.patch.object(DjangoAwardRepository, "add_all", side_effect=InvalidAward("失敗")),
             self.assertRaises(InvalidAward),
         ):
-            build_pennant_offseason_service(self.world_a).close_season()
+            build_pennant_offseason_service(world_scope(self.world_a)).close_season()
 
         self.assertEqual(orm_models.PlayerStint.objects.filter(team__league__world_id=self.world_a).count(), stints)
         self.assertFalse(orm_models.PennantPlayerRatings.objects.filter(year=YEAR + 2).exists())
@@ -154,7 +156,9 @@ class SavedAwardsTest(ClosedYearCase):
         expected = Counter(row.player_id for row in self.saved())
         expected.update(
             row.player_id
-            for row in derive_award_rows(build_world_league_view_service(self.world_a), YEAR + 1, self.league_id)
+            for row in derive_award_rows(
+                build_league_view_service(world_scope(self.world_a)), YEAR + 1, self.league_id
+            )
         )
         with (
             mock.patch("myapp.application.pennant_offseason.plan_offseason", wraps=plan_offseason) as planned,
@@ -165,7 +169,7 @@ class SavedAwardsTest(ClosedYearCase):
                 side_effect=LeagueViewService.get_league_titles,
             ) as titles,
         ):
-            build_pennant_offseason_service(self.world_a).close_season()
+            build_pennant_offseason_service(world_scope(self.world_a)).close_season()
 
         clubs = planned.call_args.args[0]
         shown = {p.player_id: p.track_record.titles for club in clubs for p in club.players}
@@ -184,13 +188,15 @@ class ScreensReadTheAwardsTest(ClosedYearCase):
             autospec=True,
             side_effect=LeagueViewService.get_league_titles,
         ) as titles:
-            history = build_pennant_history_service(self.world_a).get_world_history(self.context(), league_id=None)
+            history = build_pennant_history_service(world_scope(self.world_a)).get_world_history(
+                self.context(), league_id=None
+            )
 
         self.assertEqual({call.args[2] for call in titles.call_args_list}, {YEAR + 1})
         first, second = history.years
         shown = {(c.department_key, h.player_id) for c in (*first.batting, *first.pitching) for h in c.holders}
         self.assertEqual(shown, {(row.title.value, row.player_id) for row in self.saved()})
-        derived = derive_award_rows(build_world_league_view_service(self.world_a), YEAR + 1, self.league_id)
+        derived = derive_award_rows(build_league_view_service(world_scope(self.world_a)), YEAR + 1, self.league_id)
         shown = {(c.department_key, h.player_id) for c in (*second.batting, *second.pitching) for h in c.holders}
         self.assertEqual(shown, {(row.title.value, row.player_id) for row in derived})
 
@@ -201,8 +207,8 @@ class ScreensReadTheAwardsTest(ClosedYearCase):
         row = next(r for r in self.saved() if r.value == "9.999")
 
         pages = (
-            reverse("pennant_history", args=[self.world_a]),
-            reverse("pennant_team_history", args=[self.world_a, row.team_id]),
+            ws_url("pennant_history", self.world_a),
+            ws_url("pennant_team_history", self.world_a, row.team_id),
             self.player_url(row),
         )
         for url in pages:
@@ -212,7 +218,9 @@ class ScreensReadTheAwardsTest(ClosedYearCase):
     def test_the_club_history_lists_the_awards_of_the_club(self):
         for team_id in {row.team_id for row in self.saved()}:
             with self.subTest(team_id=team_id):
-                club = build_pennant_history_service(self.world_a).get_club_history(self.context(), team_id)
+                club = build_pennant_history_service(world_scope(self.world_a)).get_club_history(
+                    self.context(), team_id
+                )
                 first = next(s for s in club.seasons if s.year == YEAR)
                 self.assertEqual(
                     [(t.label, t.player_id) for t in first.titles],
@@ -234,7 +242,7 @@ class PlayerPageTest(ClosedYearCase):
         )
 
     def test_the_unclosed_year_is_derived_on_the_player_page(self):
-        derived = derive_award_rows(build_world_league_view_service(self.world_a), YEAR + 1, self.league_id)
+        derived = derive_award_rows(build_league_view_service(world_scope(self.world_a)), YEAR + 1, self.league_id)
         row = derived[0]
 
         awards = self.client.get(self.player_url(row)).context["awards"]
@@ -262,9 +270,7 @@ class PlayerPageTest(ClosedYearCase):
             autospec=True,
             side_effect=LeagueViewService.get_league_titles,
         ) as titles:
-            response = self.client.get(
-                reverse("pennant_player_detail", args=[self.world_a, stint.team_id, stint.player_id])
-            )
+            response = self.client.get(ws_url("pennant_player_detail", self.world_a, stint.team_id, stint.player_id))
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(titles.call_count, 0)
@@ -272,7 +278,9 @@ class PlayerPageTest(ClosedYearCase):
     def test_a_player_without_titles_has_no_card(self):
         holders = {row.player_id for row in self.saved()} | {
             row.player_id
-            for row in derive_award_rows(build_world_league_view_service(self.world_a), YEAR + 1, self.league_id)
+            for row in derive_award_rows(
+                build_league_view_service(world_scope(self.world_a)), YEAR + 1, self.league_id
+            )
         }
         stint = (
             orm_models.PlayerStint.objects.filter(team__league__world_id=self.world_a)
@@ -280,9 +288,7 @@ class PlayerPageTest(ClosedYearCase):
             .first()
         )
 
-        response = self.client.get(
-            reverse("pennant_player_detail", args=[self.world_a, stint.team_id, stint.player_id])
-        )
+        response = self.client.get(ws_url("pennant_player_detail", self.world_a, stint.team_id, stint.player_id))
 
         self.assertEqual(response.status_code, 200)
         self.assertNotContains(response, "獲得タイトル")
@@ -290,7 +296,7 @@ class PlayerPageTest(ClosedYearCase):
     def test_the_real_data_page_has_no_titles(self):
         stint = orm_models.PlayerStint.objects.filter(team__league__world__isnull=True).first()
 
-        response = self.client.get(reverse("player_detail", args=[stint.team_id, stint.player_id]))
+        response = self.client.get(ws_url("player_detail", stint.team_id, stint.player_id))
 
         self.assertEqual(response.status_code, 200)
         self.assertNotContains(response, "獲得タイトル")
@@ -306,13 +312,13 @@ class ClosedYearGamesTest(ClosedYearCase):
             .order_by("id")
             .values_list("id", flat=True)[0]
         )
-        return DjangoGameRepository(WorldScope.pennant(self.world_a)).find_by_id(game_id)
+        return DjangoGameRepository(world_scope(self.world_a)).find_by_id(game_id)
 
     def test_a_game_of_the_closed_year_cannot_be_saved(self):
         game = self.game_of(YEAR)
 
         with self.assertRaises(AlreadyClosed) as raised:
-            DjangoGameRepository(WorldScope.pennant(self.world_a)).save(game)
+            DjangoGameRepository(world_scope(self.world_a)).save(game)
 
         self.assertEqual(raised.exception.year, YEAR)
 
@@ -322,7 +328,7 @@ class ClosedYearGamesTest(ClosedYearCase):
         before = orm_models.Game.objects.count()
 
         with self.assertRaises(AlreadyClosed):
-            DjangoGameRepository(WorldScope.pennant(self.world_a)).add_all([game])
+            DjangoGameRepository(world_scope(self.world_a)).add_all([game])
 
         self.assertEqual(orm_models.Game.objects.count(), before)
 
@@ -330,7 +336,7 @@ class ClosedYearGamesTest(ClosedYearCase):
         """締める前の年（シーズン終了の後。ポストシーズンの試合など）は書ける。"""
         game = self.game_of(YEAR + 1)
 
-        DjangoGameRepository(WorldScope.pennant(self.world_a)).save(game)
+        DjangoGameRepository(world_scope(self.world_a)).save(game)
 
 
 class AwardScopeTest(ClosedYearCase):
@@ -348,27 +354,27 @@ class AwardScopeTest(ClosedYearCase):
 
     def test_a_year_with_awards_cannot_be_written_again(self):
         with self.assertRaises(InvalidAward):
-            DjangoAwardRepository(WorldScope.pennant(self.world_a)).add_all([self.award(year=YEAR)])
+            DjangoAwardRepository(world_scope(self.world_a)).add_all([self.award(year=YEAR)])
 
     def test_the_same_award_twice_is_refused(self):
         with self.assertRaises(InvalidAward):
-            DjangoAwardRepository(WorldScope.pennant(self.world_a)).add_all([self.award(), self.award()])
+            DjangoAwardRepository(world_scope(self.world_a)).add_all([self.award(), self.award()])
 
     def test_the_real_data_cannot_hold_awards(self):
         with self.assertRaises(InvalidWorld):
-            DjangoAwardRepository(WorldScope.real()).add_all([self.award()])
+            DjangoAwardRepository(real_scope()).add_all([self.award()])
 
     def test_another_world_neither_reads_nor_writes_them(self):
         self.assertEqual(self.saved(self.world_b), [])
-        self.assertEqual(DjangoAwardRepository(WorldScope.pennant(self.world_b)).count_by_player(), {})
+        self.assertEqual(DjangoAwardRepository(world_scope(self.world_b)).count_by_player(), {})
         with self.assertRaises(InvalidAward):
-            DjangoAwardRepository(WorldScope.pennant(self.world_b)).add_all([self.award()])
+            DjangoAwardRepository(world_scope(self.world_b)).add_all([self.award()])
 
     def test_a_player_or_team_outside_the_world_is_refused(self):
         other_team = orm_models.Team.objects.filter(league__world_id=self.world_b).first()
         other_player = orm_models.PlayerStint.objects.filter(team=other_team).first().player_id
         real_player = orm_models.PlayerStint.objects.filter(team__league__world__isnull=True).first().player_id
-        repository = DjangoAwardRepository(WorldScope.pennant(self.world_a))
+        repository = DjangoAwardRepository(world_scope(self.world_a))
         for award in (
             self.award(team_id=other_team.id),
             self.award(player_id=other_player),
@@ -380,7 +386,7 @@ class AwardScopeTest(ClosedYearCase):
     def test_deleting_the_world_deletes_its_awards(self):
         self.assertTrue(orm_models.PennantAward.objects.filter(league__world_id=self.world_a).exists())
 
-        build_pennant_world_service().delete_world(self.world_a)
+        build_pennant_world_service(real_scope()).delete_world(self.world_a)
 
         self.assertFalse(orm_models.PennantAward.objects.filter(league_id=self.league_id).exists())
 

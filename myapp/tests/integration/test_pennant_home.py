@@ -12,7 +12,6 @@ from django.contrib.messages import get_messages
 from django.db import connection
 from django.test import SimpleTestCase
 from django.test.utils import CaptureQueriesContext
-from django.urls import reverse
 
 from myapp.application.dto import LeagueStandings, OwnTeamSummary, StandingRow, WorldContext
 from myapp.application.pennant_home import PennantHomeService
@@ -20,9 +19,9 @@ from myapp.domain.exceptions import AlreadyAdvanced, InvalidSchedule
 from myapp.domain.pennant.schedule import AdvanceTarget, Fixture
 from myapp.domain.pennant.season import SCREEN_ADVANCE_TARGETS, SeasonPhase, summary_period
 from myapp.infrastructure import orm_models
-from myapp.presentation.views import build_pennant_season_service, build_world_league_view_service
+from myapp.presentation.views import build_league_view_service, build_pennant_season_service
 
-from ..helpers import max_games_per_advance
+from ..helpers import default_workspace, make_editor, max_games_per_advance, real_scope, world_scope, ws_url
 from .test_pennant_advance import SEASON_GAMES, YEAR, SeasonCase
 
 # 1シーズンを終えた世界のシード（同率で終わらないもの）
@@ -38,15 +37,16 @@ class HomeCase(SeasonCase):
     @classmethod
     def setUpTestData(cls):
         super().setUpTestData()
-        cls.owner = User.objects.create_user("owner", password="x")
+        # 世界に書き込めるのは、作成者で今もワークスペースの全体の編集権を持つ人（W4 の決定1）。作成者は編集者にする
+        cls.owner = make_editor(User.objects.create_user("owner", password="x"))
         cls.other = User.objects.create_user("other", password="x")
         orm_models.PennantWorld.objects.filter(id=cls.world_a).update(owner_id=cls.owner.id)
 
     def home_url(self, world_id=None) -> str:
-        return reverse("pennant_world", args=[self.world_a if world_id is None else world_id])
+        return ws_url("pennant_world", self.world_a if world_id is None else world_id)
 
     def advance_url(self, world_id=None) -> str:
-        return reverse("pennant_advance", args=[self.world_a if world_id is None else world_id])
+        return ws_url("pennant_advance", self.world_a if world_id is None else world_id)
 
     def post_advance(self, target, *, expected="", world_id=None):
         return self.client.post(self.advance_url(world_id), {"target": target, "expected_today": expected})
@@ -60,7 +60,7 @@ class HomeCase(SeasonCase):
 
     def start_season(self) -> None:
         """日程だけ作る（まだ1試合も進めない）。"""
-        build_pennant_season_service(self.world_a).ensure_schedule()
+        build_pennant_season_service(world_scope(self.world_a)).ensure_schedule()
 
 
 class FinishedSeasonCase(HomeCase):
@@ -74,8 +74,8 @@ class FinishedSeasonCase(HomeCase):
         # 優勝の印を確かめるので、球団2つが同率にならないシードで回す（世界Aのシード7は、
         # 投手の疲労（#97）を入れたら同率で終わるようになった）
         orm_models.PennantWorld.objects.filter(id=cls.world_a).update(seed=FINISHED_SEASON_SEED)
-        build_pennant_season_service(cls.world_a).advance(AdvanceTarget.SEASON_END)
-        (league,) = build_world_league_view_service(cls.world_a).get_league_standings(YEAR)
+        build_pennant_season_service(world_scope(cls.world_a)).advance(AdvanceTarget.SEASON_END)
+        (league,) = build_league_view_service(world_scope(cls.world_a)).get_league_standings(YEAR)
         first, second = league.rows[:2]
         # 球団2つで同率なら、優勝の印を確かめるテストにこの世界は使えない
         assert (first.wins, first.losses) != (second.wins, second.losses), "同率の世界は使えない"
@@ -95,7 +95,7 @@ class FinishedSeasonHomeTest(FinishedSeasonCase):
 
     def test_a_finished_season_says_there_is_nothing_to_advance(self):
         self.client.force_login(self.owner)
-        today = build_pennant_season_service(self.world_a)._context_query.last_played_on()
+        today = build_pennant_season_service(world_scope(self.world_a))._context_query.last_played_on()
         before = self.games_in()
 
         response = self.post_advance("day", expected=today.isoformat())
@@ -121,7 +121,7 @@ class HomeScreenTest(HomeCase):
                     self.client.force_login(user)
                 content = self.client.get(self.home_url()).content.decode()
                 self.assertNotIn(self.advance_url(), content)
-                self.assertNotIn(reverse("pennant_delete", args=[self.world_a]), content)
+                self.assertNotIn(ws_url("pennant_delete", self.world_a), content)
 
     def test_the_owner_sees_the_advance_form_and_the_delete_link(self):
         self.start_season()
@@ -132,11 +132,11 @@ class HomeScreenTest(HomeCase):
         self.assertIn(f'action="{self.advance_url()}"', content)
         self.assertIn("1日進める", content)
         self.assertIn("1週間進める", content)
-        self.assertIn(reverse("pennant_delete", args=[self.world_a]), content)
+        self.assertIn(ws_url("pennant_delete", self.world_a), content)
 
-    def test_an_admin_who_is_not_the_owner_sees_nothing_to_write(self):
-        """管理ユーザーの権限は世界に及ばない（世界は遊ぶ人のセーブデータ）。"""
-        self.client.force_login(User.objects.create_superuser("root", password="x"))
+    def test_an_editor_who_is_not_the_owner_sees_nothing_to_write(self):
+        """ワークスペースの編集者でも、世界の作成者でなければ書けない（世界は遊ぶ人のセーブデータ）。"""
+        self.client.force_login(make_editor(User.objects.create_user("editor", password="x")))
 
         content = self.client.get(self.home_url()).content.decode()
 
@@ -163,7 +163,7 @@ class HomeScreenTest(HomeCase):
     def test_the_next_games_and_the_standings_after_a_few_days(self):
         self.start_season()
         for _ in range(3):
-            build_pennant_season_service(self.world_a).advance(AdvanceTarget.DAY)
+            build_pennant_season_service(world_scope(self.world_a)).advance(AdvanceTarget.DAY)
 
         content = self.client.get(self.home_url()).content.decode()
 
@@ -174,7 +174,7 @@ class HomeScreenTest(HomeCase):
 
     def test_the_standings_switch_is_shown_only_when_there_are_several_leagues(self):
         self.start_season()
-        build_pennant_season_service(self.world_a).advance(AdvanceTarget.DAY)
+        build_pennant_season_service(world_scope(self.world_a)).advance(AdvanceTarget.DAY)
 
         content = self.client.get(self.home_url()).content.decode()
 
@@ -192,7 +192,7 @@ class HomeScreenTest(HomeCase):
         for url in (
             self.home_url(missing),
             self.advance_url(missing),
-            reverse("pennant_delete", args=[missing]),
+            ws_url("pennant_delete", missing),
         ):
             with self.subTest(url=url):
                 self.assertEqual(self.client.get(url).status_code, 404)
@@ -221,8 +221,8 @@ class AdvancePermissionTest(HomeCase):
         self.assertEqual(self.post_advance("day").status_code, 403)
         self.assertEqual(self.games_in(), 0)
 
-    def test_a_superuser_who_is_not_the_owner_cannot_advance(self):
-        self.client.force_login(User.objects.create_superuser("root", password="x"))
+    def test_an_editor_who_is_not_the_owner_cannot_advance(self):
+        self.client.force_login(make_editor(User.objects.create_user("editor", password="x")))
 
         self.assertEqual(self.post_advance("day").status_code, 403)
         self.assertEqual(self.games_in(), 0)
@@ -239,6 +239,88 @@ class AdvancePermissionTest(HomeCase):
         self.post_advance("day")
 
         self.assertEqual(self.games_in(self.world_b), 0)
+
+
+class WorldWriteAfterMembershipChangeTest(HomeCase):
+    """世界の書き込みは、作成者で今もワークスペースの全体の編集権を持つ人だけ（W4 の決定1）。削除は持ち主も（決定2）。
+
+    - 除名した作成者・担当に変えた作成者は読むだけ（導線が消え、書き込みは 403。世界の行は変えないので戻せば書ける）。
+    - ワークスペースの持ち主は、ほかの人の世界を消せる（削除の導線と削除）が、進める・設定はできない。
+    """
+
+    def delete_url(self) -> str:
+        return ws_url("pennant_delete", self.world_a)
+
+    def settings_url(self) -> str:
+        return ws_url("pennant_settings", self.world_a)
+
+    def remove_from_editors(self) -> None:
+        orm_models.WorkspaceEditor.objects.filter(workspace=default_workspace(), user=self.owner).delete()
+
+    def assert_reads_only(self) -> None:
+        self.client.force_login(self.owner)
+        content = self.client.get(self.home_url()).content.decode()
+        self.assertNotIn(self.advance_url(), content)
+        self.assertNotIn(self.settings_url(), content)
+        self.assertNotIn(self.delete_url(), content)
+
+        self.assertEqual(self.post_advance("day").status_code, 403)
+        self.assertEqual(self.games_in(), 0)
+        self.assertEqual(self.client.get(self.delete_url()).status_code, 403)
+        self.assertEqual(self.client.post(self.delete_url()).status_code, 403)
+        self.assertEqual(self.client.get(self.settings_url()).status_code, 200, "設定は誰でも読める")
+        self.assertEqual(self.client.post(self.settings_url(), {"postseason_format": "NONE"}).status_code, 403)
+        self.assertTrue(orm_models.PennantWorld.objects.filter(id=self.world_a).exists())
+
+    def test_a_removed_creator_only_reads(self):
+        self.remove_from_editors()
+        self.assert_reads_only()
+
+    def test_a_creator_turned_into_a_team_manager_only_reads(self):
+        self.remove_from_editors()
+        self.home.managers.add(self.owner)
+        self.assert_reads_only()
+
+    def test_a_creator_invited_back_writes_again(self):
+        """世界の行は変えないので、全体の編集者に戻せば、また書ける。"""
+        self.remove_from_editors()
+        make_editor(self.owner)
+        self.client.force_login(self.owner)
+
+        self.assertEqual(self.post_advance("day").status_code, 302)
+        self.assertGreater(self.games_in(), 0)
+
+    def test_the_workspace_owner_deletes_but_does_not_advance_a_world_of_another(self):
+        self.client.force_login(default_workspace().owner)
+
+        content = self.client.get(self.home_url()).content.decode()
+        self.assertIn(self.delete_url(), content)
+        self.assertNotIn(self.advance_url(), content)
+        self.assertNotIn(self.settings_url(), content)
+        self.assertEqual(self.post_advance("day").status_code, 403)
+        self.assertEqual(self.client.post(self.settings_url(), {"postseason_format": "NONE"}).status_code, 403)
+        self.assertEqual(self.games_in(), 0)
+
+        self.assertEqual(self.client.get(self.delete_url()).status_code, 200)
+        response = self.client.post(self.delete_url())
+
+        self.assertRedirects(response, ws_url("pennant_index"), fetch_redirect_response=False)
+        self.assertFalse(orm_models.PennantWorld.objects.filter(id=self.world_a).exists())
+
+    def test_the_workspace_owner_also_deletes_a_world_without_a_creator(self):
+        """コマンドで作った（作成者のいない）世界も、持ち主が消せる（世界が残るとワークスペースを消せないため）。"""
+        self.client.force_login(default_workspace().owner)
+
+        self.client.post(ws_url("pennant_delete", self.world_b))
+
+        self.assertFalse(orm_models.PennantWorld.objects.filter(id=self.world_b).exists())
+
+    def test_an_editor_who_did_not_create_the_world_cannot_delete_it(self):
+        self.client.force_login(make_editor(User.objects.create_user("editor", password="x")))
+
+        self.assertNotIn(self.delete_url(), self.client.get(self.home_url()).content.decode())
+        self.assertEqual(self.client.post(self.delete_url()).status_code, 403)
+        self.assertTrue(orm_models.PennantWorld.objects.filter(id=self.world_a).exists())
 
 
 class AdvanceTest(HomeCase):
@@ -268,7 +350,7 @@ class AdvanceTest(HomeCase):
 
     def test_the_since_is_the_day_before_when_advancing_from_a_played_day(self):
         self.post_advance("day")
-        today = build_pennant_season_service(self.world_a)._context_query.last_played_on()
+        today = build_pennant_season_service(world_scope(self.world_a))._context_query.last_played_on()
 
         response = self.post_advance("day", expected=today.isoformat())
 
@@ -277,7 +359,7 @@ class AdvanceTest(HomeCase):
 
     def test_a_week_advances_the_games_of_seven_days(self):
         self.post_advance("day")
-        today = build_pennant_season_service(self.world_a)._context_query.last_played_on()
+        today = build_pennant_season_service(world_scope(self.world_a))._context_query.last_played_on()
 
         self.post_advance("week", expected=today.isoformat())
 
@@ -328,7 +410,7 @@ class AdvanceTest(HomeCase):
 
     def test_the_limit_on_one_advance_is_kept(self):
         """1回の上限を超える範囲は、何も作らずに断る（画面の応答が返らなくなる前に）。"""
-        service = build_pennant_season_service(self.world_a)
+        service = build_pennant_season_service(world_scope(self.world_a))
         service.ensure_schedule()
 
         with self.assertRaises(InvalidSchedule) as raised:
@@ -341,7 +423,7 @@ class AdvanceTest(HomeCase):
         with max_games_per_advance(3):
             self.start_season()
             self.post_advance("day")  # 1試合は通る
-            today = build_pennant_season_service(self.world_a)._context_query.last_played_on()
+            today = build_pennant_season_service(world_scope(self.world_a))._context_query.last_played_on()
             response = self.post_advance("week", expected=today.isoformat())
 
         self.assertEqual(self.games_in(), 1)
@@ -349,7 +431,7 @@ class AdvanceTest(HomeCase):
 
     def test_the_service_refuses_when_the_world_has_moved_on(self):
         """画面を開いたときの今日と違えば、何も作らずに止まる（照合は、今日を読んだ直後に service が行う）。"""
-        service = build_pennant_season_service(self.world_a)
+        service = build_pennant_season_service(world_scope(self.world_a))
         service.advance(AdvanceTarget.DAY)
         today = service._context_query.last_played_on()
 
@@ -362,13 +444,13 @@ class AdvanceTest(HomeCase):
         self.assertEqual(self.games_in(), 2)
 
     def test_the_service_accepts_none_as_a_world_without_games(self):
-        build_pennant_season_service(self.world_a).advance(AdvanceTarget.DAY, expected_today=None)
+        build_pennant_season_service(world_scope(self.world_a)).advance(AdvanceTarget.DAY, expected_today=None)
 
         self.assertEqual(self.games_in(), 1)
 
     def test_the_commands_are_not_limited(self):
         """管理コマンドは上限を渡さない（シーズン終了まで通しで進められる）。"""
-        report = build_pennant_season_service(self.world_a).advance(AdvanceTarget.SEASON_END)
+        report = build_pennant_season_service(world_scope(self.world_a)).advance(AdvanceTarget.SEASON_END)
 
         self.assertEqual(report.games, SEASON_GAMES)
         self.assertGreater(report.games, 100)
@@ -457,7 +539,7 @@ class AdvanceOptionsTest(SimpleTestCase):
 class SummaryTest(HomeCase):
     def advance_days(self, count: int) -> date:
         """日程を作って `count` 日進める。進めたあとの今日（最後の試合日）を返す。"""
-        service = build_pennant_season_service(self.world_a)
+        service = build_pennant_season_service(world_scope(self.world_a))
         service.ensure_schedule()
         for _ in range(count):
             service.advance(AdvanceTarget.DAY)
@@ -539,14 +621,16 @@ class SummaryTest(HomeCase):
             return len(captured)
 
         short = count()
-        build_pennant_season_service(self.world_a).advance(AdvanceTarget.WEEK)
+        build_pennant_season_service(world_scope(self.world_a)).advance(AdvanceTarget.WEEK)
         self.assertEqual(count(), short)
 
     def _home(self, *, since):
         from myapp.presentation.views import build_pennant_home_service, build_pennant_world_view
 
-        context = build_pennant_world_view().get_context(self.world_a)
-        return build_pennant_home_service(self.world_a).get_home(context, since=since, include_advance=False)
+        context = build_pennant_world_view(real_scope().workspace_id).get_context(self.world_a)
+        return build_pennant_home_service(world_scope(self.world_a)).get_home(
+            context, since=since, include_advance=False
+        )
 
 
 class StandingsSwitchTest(SimpleTestCase):

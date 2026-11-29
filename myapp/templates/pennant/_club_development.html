@@ -50,7 +50,7 @@
                 <td>{{ row.contract_season }}年目{% if row.is_expiring %} <span class="badge bg-warning text-dark" data-testid="expiring-badge">今季で満了</span>{% endif %}</td>
                 {% if is_owner and not development.blocked_reason %}
                   <td class="text-end">
-                    <form method="post" action="{% url 'pennant_club' world.world_id %}" class="m-0" onsubmit="return confirm('{{ row.name|escapejs }}を支配下に登録します。登録は取り消せません。よろしいですか?')">
+                    <form method="post" action="{% workspace_url 'pennant_club' world.world_id %}" class="m-0" onsubmit="return confirm('{{ row.name|escapejs }}を支配下に登録します。登録は取り消せません。よろしいですか?')">
                       {% csrf_token %}
                       <input type="hidden" name="section" value="development">
                       <input type="hidden" name="player" value="{{ row.player_id }}">

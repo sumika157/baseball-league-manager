@@ -15,7 +15,6 @@ from django.test import SimpleTestCase
 
 from myapp.domain.entities import ensure_draft_fits_career
 from myapp.domain.pennant.roster import DEVELOPMENT_BAND, OPENING_REGISTERED_BAND, RegisteredBand
-from myapp.domain.pennant.world import WorldScope
 from myapp.domain.value_objects import AcquisitionRoute, ContractStatus, Profile
 from myapp.domain.virtual_players import generator
 from myapp.infrastructure import orm_models
@@ -23,6 +22,7 @@ from myapp.infrastructure.repositories import DjangoTeamRepository
 from myapp.management.commands import seed_virtual_players
 from myapp.management.commands.seed_virtual_players import ORIGINAL_PLAYER_READINGS
 
+from ..helpers import DEFAULT_WORKSPACE_KEY, real_scope
 from .base import BaseCase
 
 COMMAND = "seed_virtual_players"
@@ -30,7 +30,7 @@ COMMAND = "seed_virtual_players"
 
 def run(*args) -> str:
     out = StringIO()
-    call_command(COMMAND, "--seed", "1", *args, stdout=out)
+    call_command(COMMAND, "--workspace", DEFAULT_WORKSPACE_KEY, "--seed", "1", *args, stdout=out)
     return out.getvalue()
 
 
@@ -119,7 +119,7 @@ class SeedRosterTest(BaseCase):
                     # 助っ人は支配下だけ（1球団の外国人の上限は育成も数えるので、上限を支配下に回す）
                     self.assertFalse(stint.player.is_foreign_player)
             # 集約として読み戻しても区分の規則に通る
-            DjangoTeamRepository(WorldScope.real()).find_by_id(team.id)
+            DjangoTeamRepository(real_scope()).find_by_id(team.id)
 
     def test_registered_stays_within_the_league_limit(self):
         self.league.registered_player_limit = 40
@@ -207,7 +207,7 @@ class SeedRosterTest(BaseCase):
                     self.assertEqual(
                         player.is_development_draft, s.acquired_via == AcquisitionRoute.DEVELOPMENTAL_DRAFT.value
                     )
-            for player in DjangoTeamRepository(WorldScope.real()).find_by_id(team.id).players:
+            for player in DjangoTeamRepository(real_scope()).find_by_id(team.id).players:
                 ensure_draft_fits_career(player.profile.draft, player.career)
 
     def test_rounds_continue_after_the_existing_ones(self):
@@ -219,7 +219,9 @@ class SeedRosterTest(BaseCase):
         add_player(self.team, "既存育成", number=51, draft_year=2019, draft_round=2, is_development_draft=True)
         add_player(self.rival, "他球団", number=50, draft_year=2019, draft_round=9)
 
-        last = seed_virtual_players.Command._next_rounds(self.team)
+        command = seed_virtual_players.Command()
+        command._scope = real_scope()  # `handle` が `--workspace` から決める範囲
+        last = command._next_rounds(self.team)
 
         self.assertEqual(last, {(2019, False): 5, (2019, True): 2})
 

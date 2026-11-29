@@ -11,12 +11,27 @@ ORM モデルとドメインオブジェクトの相互変換（マッピング�
 from __future__ import annotations
 
 from collections.abc import Callable, Collection, Iterable, Sequence
-from dataclasses import dataclass
-from datetime import date
+from dataclasses import dataclass, replace
+from datetime import date, datetime
 from typing import Any, Protocol
 
+from django.apps import apps
 from django.db import IntegrityError, models, transaction
-from django.db.models import Count, Exists, Max, Min, OuterRef, Prefetch, Q, QuerySet, Sum
+from django.db.models import (
+    Count,
+    Exists,
+    F,
+    Func,
+    IntegerField,
+    Max,
+    Min,
+    OuterRef,
+    Prefetch,
+    Q,
+    QuerySet,
+    Subquery,
+    Sum,
+)
 
 from ..domain.entities import (
     Captaincy,
@@ -31,29 +46,37 @@ from ..domain.entities import (
     Player,
     RunnerAdvance,
     RunnerSubstitution,
+    Stadium,
     Stint,
     Team,
 )
 from ..domain.exceptions import (
     AlreadyClosed,
+    DomainError,
     DraftConflict,
     DraftStarted,
+    DuplicateName,
     GameNotFound,
     InvalidAward,
     InvalidChampionship,
     InvalidDraftAction,
     InvalidGame,
+    InvalidInvitation,
     InvalidPopularity,
     InvalidPosition,
     InvalidRatings,
     InvalidSchedule,
     InvalidStaffTenure,
     InvalidTicketPrice,
+    InvalidWorkspace,
     InvalidWorld,
     LeagueNotFound,
+    NotDeletable,
     PlayerNotFound,
+    StadiumNotFound,
     TeamNotFound,
     TicketPriceLocked,
+    WorkspaceNotFound,
     WorldNotFound,
 )
 from ..domain.pennant.awards import Award
@@ -87,8 +110,14 @@ from ..domain.pennant.staff import (
     ensure_valid_tenures,
 )
 from ..domain.pennant.ticket_price import ClubTicketPrice, TicketPrice, ticket_price_change_blocker
-from ..domain.pennant.world import World, WorldScope
+from ..domain.pennant.world import World, WorldScope, WorldUsage
 from ..domain.services import ensure_lines_match_plate_appearances
+from ..domain.setup import (
+    ensure_league_change_allowed,
+    league_deletion_blocker,
+    stadium_deletion_blocker,
+    team_deletion_blocker,
+)
 from ..domain.simulation.ratings import BatterRatings, GrowthType, PitcherRatings, Potential
 from ..domain.simulation.tactics import TacticLevel
 from ..domain.value_objects import (
@@ -116,6 +145,16 @@ from ..domain.value_objects import (
     Position,
     Profile,
     Season,
+    StadiumProfile,
+)
+from ..domain.workspace import (
+    INVITATION_UNAVAILABLE,
+    Invitation,
+    InvitedRole,
+    Visibility,
+    Workspace,
+    members_from_rows,
+    workspace_deletion_blocker,
 )
 from . import orm_models
 from .scoping import (
@@ -123,12 +162,14 @@ from .scoping import (
     awards_in,
     championships_in,
     club_plans_in,
+    declarations_in,
     development_plans_in,
     drafts_in,
     fixtures_in,
     foreign_signing_plans_in,
     game_rows_in_world,
     games_in,
+    home_stadium_in,
     leagues_in,
     midseason_registrations_in,
     players_in,
@@ -136,12 +177,16 @@ from .scoping import (
     ratings_in,
     release_plans_in,
     salary_contracts_in,
+    stadiums_in,
     staff_tenures_in,
     stage_condition,
     stints_in,
     teams_in,
+    teams_of_worlds_in,
     ticket_prices_in,
     world_condition,
+    world_direct_condition,
+    worlds_in,
 )
 
 _BATTING_FIELDS = (
@@ -206,7 +251,7 @@ class _RosterData:
     declarations: dict[int, list[FreeAgentDeclaration]]
 
     @classmethod
-    def for_players(cls, rows: Iterable[orm_models.Player]) -> _RosterData:
+    def for_players(cls, rows: Iterable[orm_models.Player], scope: WorldScope) -> _RosterData:
         players = {row.id: row for row in rows}
         player_ids = list(players)
         return cls(
@@ -217,7 +262,7 @@ class _RosterData:
             pitching=pitching_totals(player_ids, stages=StageFilter.REGULAR_ONLY),
             careers=_careers_of(player_ids),
             captaincies=_captaincies_of(player_ids),
-            declarations=_declarations_of(player_ids),
+            declarations=_declarations_of(player_ids, scope),
         )
 
 
@@ -231,18 +276,24 @@ class DjangoTeamRepository:
     def __init__(self, scope: WorldScope) -> None:
         self._scope = scope
 
+    def _team_rows(self) -> QuerySet[orm_models.Team]:
+        """範囲のチームの行。本拠地は範囲の球場だけを読む（`scoped_home_stadium_id`）。
+
+        範囲の外の球場を指す行（ORM の直書きでしか生まれない）は、参照クエリ（`home_stadium_in`）と同じく
+        本拠地なしとして読む。読み取りと集約で本拠地が食い違うと、画面では本拠地なしなのに、分岐が
+        その球場を写そうとして `StadiumNotFound` で世界を作れない。この集約を保存すると、外の球場の id は消える。
+        """
+        return teams_in(self._scope).annotate(
+            stadium=home_stadium_in(self._scope), scoped_home_stadium_id=F("stadium__id")
+        )
+
     def find_by_id(self, team_id: int) -> Team:
         try:
-            row = (
-                teams_in(self._scope)
-                .select_related("league")
-                .prefetch_related(self._stints_prefetch())
-                .get(id=team_id)
-            )
+            row = self._team_rows().select_related("league").prefetch_related(self._stints_prefetch()).get(id=team_id)
         except orm_models.Team.DoesNotExist:
             raise TeamNotFound(f"チームが見つかりません（id={team_id}）。") from None
 
-        return self._to_domain(row, roster=_RosterData.for_players(s.player for s in row.stints.all()))
+        return self._to_domain(row, roster=_RosterData.for_players((s.player for s in row.stints.all()), self._scope))
 
     def roster_signature(self) -> tuple[int, int, int, int]:
         """範囲の在籍の目印（在籍の行数・現在在籍の人数・最大の id・昇格した在籍の数）。クエリ1本。
@@ -259,7 +310,7 @@ class DjangoTeamRepository:
         return (values["total"], values["active"], values["newest"] or 0, values["promoted"])
 
     def find_all(self) -> list[Team]:
-        rows = teams_in(self._scope).select_related("league").order_by("display_order", "name")
+        rows = self._team_rows().select_related("league").order_by("display_order", "name")
         return [self._to_domain(row) for row in rows]
 
     def find_all_with_roster(self) -> list[Team]:
@@ -283,7 +334,7 @@ class DjangoTeamRepository:
 
     def _roster_rows(self) -> QuerySet[orm_models.Team]:
         return (
-            teams_in(self._scope)
+            self._team_rows()
             .select_related("league")
             .prefetch_related(self._stints_prefetch())
             .order_by("display_order", "name")
@@ -293,7 +344,7 @@ class DjangoTeamRepository:
         """渡したチーム全部のロスターを、選手をまとめて1度に読んで組み立てる。"""
         team_rows = list(rows)
         # チームごとに引くとチーム数ぶんのクエリになる（_RosterData の説明を参照）
-        roster = _RosterData.for_players(s.player for row in team_rows for s in row.stints.all())
+        roster = _RosterData.for_players((s.player for row in team_rows for s in row.stints.all()), self._scope)
         return [self._to_domain(row, roster=roster) for row in team_rows]
 
     @staticmethod
@@ -314,16 +365,45 @@ class DjangoTeamRepository:
 
         成績は試合側に持つため、ここでは書かない。
         範囲の外のリーグ・チームには書けない（別の世界の球団を書き換えない）。
+        本拠地は範囲の球場（`stadiums_in`。範囲のワークスペースの球場）だけ。外なら `StadiumNotFound` で何も書かない。
+        検査するのは新しいチームと、本拠地を変えたときだけ（チームの存在を確かめるクエリで今の本拠地も読むので、
+        本拠地を変えない保存ではクエリが増えない。範囲の外の球場を指したままの行は、このワークスペースへの書き込みの
+        結果ではないので、変えない限り咎めない）。
 
         **選手・在籍・FA 宣言・主将は、保存する時点の DB の行と比べて変わった行だけを書く**（`_write_changed`。#176）。
         全員を書き直すと、シーズンを締める処理が引退した選手まで含めて約1.3万行（8リーグの9シーズン目）を書き、その間ずっと書き込みロックを持っていた。
         保存した後の DB の状態は全員を書き直す形と同じで、持っていない行は消さない（upsert だけ）。
         比べる相手は読み込んだ時点の写しではなく今の行なので、同じ選手を2つの集約で続けて保存する移籍も書き漏らさない。
+
+        **名前と所属リーグ（W3。#79）**: 新しいチームと改名のときだけ、範囲の中に同じ名前のチームが無いかを確かめる
+        （`DuplicateName`。チームの帰属はリーグ経由なので DB の一意制約では書けない）。所属リーグを変えるときは、
+        そのチームの試合を数えて domain の規則（`ensure_league_change_allowed`）を通す
+        （試合があれば `LeagueChangeLocked`）。
+        どちらも今の行を読むクエリで今の名前・リーグも読むので、名前もリーグも変えない保存ではクエリが増えない。
+        どの検査も書く前に済ませ、通らなければ何も書かない。
         """
         if team.league_id is None or not leagues_in(self._scope).filter(id=team.league_id).exists():
             raise LeagueNotFound(f"リーグが見つかりません（id={team.league_id}）。")
-        if team.id is not None and not teams_in(self._scope).filter(id=team.id).exists():
-            raise TeamNotFound(f"チームが見つかりません（id={team.id}）。")
+        stadium_changed = renamed = True
+        if team.id is not None:
+            saved = teams_in(self._scope).filter(id=team.id).values("home_stadium_id", "league_id", "name").first()
+            if saved is None:
+                raise TeamNotFound(f"チームが見つかりません（id={team.id}）。")
+            stadium_changed = saved["home_stadium_id"] != team.home_stadium_id
+            # 集約は名前の前後の空白を除いて読むので、除いた形で比べる（空白つきの古い行の保存を改名扱いにしない）
+            renamed = saved["name"].strip() != team.name
+            if saved["league_id"] != team.league_id:
+                # 数え方は一覧（`TeamSetupRow.league_change_blocker`）と同じ注釈（`team_game_count`）
+                counts = usage_counts(teams_in(self._scope).filter(id=team.id), {"game_count": team_game_count()})
+                ensure_league_change_allowed(counts["game_count"] if counts else 0)
+        if renamed:
+            ensure_team_name_free(teams_in(self._scope), team.name, team.id)
+        if (
+            stadium_changed
+            and team.home_stadium_id is not None
+            and not stadiums_in(self._scope).filter(id=team.home_stadium_id).exists()
+        ):
+            raise StadiumNotFound(f"球場が見つかりません（id={team.home_stadium_id}）。")
 
         # id=None（未保存）なら update_or_create が新規作成に落ちる。この使い方は
         # 型スタブで表現できないため、このファイルの id 検索は ignore で明示する
@@ -375,6 +455,35 @@ class DjangoTeamRepository:
         )
         return team
 
+    @transaction.atomic
+    def save_display_orders(self, teams: Sequence[Team]) -> None:
+        """渡したチームの表示順だけを書く（W3 T8）。範囲の外のチームがあれば `TeamNotFound` で何も書かない。
+
+        `save` を通さないので、名前・所属リーグ・本拠地の検査と在籍の比較は走らない（表示順のほかは書かない）。
+        """
+        _write_display_orders(
+            orm_models.Team,
+            teams_in(self._scope),
+            teams,
+            lambda team_id: TeamNotFound(f"チームが見つかりません（id={team_id}）。"),
+        )
+
+    @transaction.atomic
+    def delete(self, team_id: int) -> None:
+        """チームを消す。範囲の外は `TeamNotFound`、在籍・主将の在任・試合があれば `NotDeletable`（何も消さない）。
+
+        数を読む → domain の規則（`team_deletion_blocker`）→ 範囲で絞った1行を消す、を1つのトランザクションで行う。
+        消えるのはチームの行と、担当者の割り当て（中間表）だけ（在籍・試合が無いので連鎖で消える行は無い）。
+        """
+        rows = teams_in(self._scope).filter(id=team_id)
+        counts = usage_counts(rows, team_usage())
+        if counts is None:
+            raise TeamNotFound(f"チームが見つかりません（id={team_id}）。")
+        reason = team_deletion_blocker(counts["stint_count"], counts["captaincy_count"], counts["game_count"])
+        if reason is not None:
+            raise NotDeletable(reason)
+        rows.delete()
+
     # --- 内部処理 ---
 
     def _to_domain(self, row: orm_models.Team, *, roster: _RosterData | None = None) -> Team:
@@ -415,7 +524,8 @@ class DjangoTeamRepository:
             id=row.id,
             league_id=row.league_id,
             name=row.name,
-            home_stadium_id=row.home_stadium_id,
+            # 範囲の外の球場は本拠地なし（`_team_rows` の注釈。注釈の列は型スタブがモデルの属性として知らない）
+            home_stadium_id=row.scoped_home_stadium_id,  # type: ignore[attr-defined]
             display_order=row.display_order,
             players=players,
         )
@@ -454,13 +564,16 @@ def _careers_of(player_ids: list[int]) -> dict[int, list[Stint]]:
     return careers
 
 
-def _declarations_of(player_ids: list[int]) -> dict[int, list[FreeAgentDeclaration]]:
-    """選手ごとの FA 宣言。新しい順に並べる。_careers_of と同じく選手 id の集合で1本のクエリにする。"""
+def _declarations_of(player_ids: list[int], scope: WorldScope) -> dict[int, list[FreeAgentDeclaration]]:
+    """選手ごとの FA 宣言。新しい順に並べる。_careers_of と同じく選手 id の集合で1本のクエリにする。
+
+    範囲の選手の宣言だけを読む（`declarations_in`。範囲の外の選手の id を渡されても読まない）。
+    """
     if not player_ids:
         return {}
 
     declarations: dict[int, list[FreeAgentDeclaration]] = {}
-    rows = orm_models.PlayerFreeAgentDeclaration.objects.filter(player_id__in=player_ids).order_by("-year", "-id")
+    rows = declarations_in(scope).filter(player_id__in=player_ids).order_by("-year", "-id")
     for row in rows:
         declarations.setdefault(row.player_id, []).append(
             FreeAgentDeclaration(id=row.id, year=row.year, kind=FreeAgencyKind.from_label(row.kind))
@@ -603,7 +716,10 @@ def _captaincy_values(captaincy: Captaincy, player_id: int) -> dict[str, Any]:
 
 
 def draft_of(year: int | None, round_: int | None, *, is_development: bool) -> DraftPick | None:
-    """ドラフトの3列から。年が空ならドラフトを経ていない（None）。参照クエリもこれを通す（変換の出典を1つにする）。"""
+    """保存済みのドラフトの3列から。年が空ならドラフトを経ていない（None）。参照クエリもこれを通す（読む変換の出典を1つにする）。
+
+    入力（管理画面・サイトの選手の編集）の検査と変換は `DraftPick.from_inputs`（年の無い順位・育成を拒む）。
+    """
     if year is None:
         return None
     return DraftPick(year=year, round=round_, is_development=is_development)
@@ -1421,8 +1537,147 @@ def foreign_rule_values(rules: ForeignPlayerRules) -> dict[str, int | None]:
     return dict(zip(FOREIGN_RULE_FIELDS, (rules.active, rules.pitchers, rules.batters), strict=True))
 
 
+# --- 登録（リーグ・チーム・球場の作成・編集・削除。W3 #79）の部品 ---
+#
+# 「消してよいか」の材料の数え方。**出典はここだけ**で、リポジトリの削除と参照クエリの一覧（`DjangoSetupQuery`）が
+# 同じ注釈を使う（数え方が2か所でずれると、一覧では消せると出るのに消すと弾かれる）。どれも相関した副問い合わせで
+# 数えるので、ほかの数と結合で掛け合わさらず、一覧の行数によらずクエリは1本のまま。
+
+
+def _count_of(rows: QuerySet[Any]) -> Subquery:
+    """`OuterRef` で外側の行に相関させた `rows` の行数（副問い合わせ1つ。GROUP BY を作らない COUNT）。"""
+    counted = rows.order_by().annotate(n=Func(F("pk"), function="COUNT", output_field=IntegerField())).values("n")
+    return Subquery(counted, output_field=IntegerField())
+
+
+def league_usage() -> dict[str, Subquery]:
+    """リーグを消してよいかの材料（`league_deletion_blocker`）: 所属するチームの数。"""
+    return {"team_count": _count_of(orm_models.Team.objects.filter(league_id=OuterRef("pk")))}
+
+
+def team_game_count() -> Subquery:
+    """チームの試合の数（`OuterRef("pk")` のチーム）。消してよいか・所属リーグを変えてよいかの材料。
+
+    区分（公式戦・ポストシーズン）もホーム・ビジターも問わず数える（消すと連鎖で消える試合の全部）。
+    """
+    pk = OuterRef("pk")
+    games = orm_models.Game.objects.filter(stage_condition("", StageFilter.ALL_STAGES))
+    return _count_of(games.filter(Q(home_team_id=pk) | Q(away_team_id=pk)))
+
+
+def team_usage() -> dict[str, Subquery]:
+    """チームを消してよいかの材料（`team_deletion_blocker`）と、消すと外れる担当者の数。
+
+    試合の数は `team_game_count`（所属リーグの変更の検査と同じ数え方）。
+    """
+    pk = OuterRef("pk")
+    return {
+        "stint_count": _count_of(orm_models.PlayerStint.objects.filter(team_id=pk)),
+        "captaincy_count": _count_of(orm_models.Captaincy.objects.filter(team_id=pk)),
+        "game_count": team_game_count(),
+        "manager_count": _count_of(orm_models.Team.managers.through.objects.filter(team_id=pk)),
+    }
+
+
+def stadium_usage(scope: WorldScope) -> dict[str, Subquery]:
+    """球場を消してよいかの材料（`stadium_deletion_blocker`）: 本拠地にしている実データのチームと、世界の球団の数。
+
+    世界の球団は、範囲のワークスペースの世界（全部）の球団を数える（世界は球場を共有する。2026-10-25 決定）。
+    """
+    pk = OuterRef("pk")
+    return {
+        "real_home_team_count": _count_of(teams_in(scope).filter(home_stadium_id=pk)),
+        "world_home_team_count": _count_of(teams_of_worlds_in(scope.workspace_id).filter(home_stadium_id=pk)),
+    }
+
+
+def usage_counts(rows: QuerySet[Any], usage: dict[str, Subquery]) -> dict[str, int] | None:
+    """`rows`（範囲で絞った1行）の、`usage`（上の注釈のどれか）の数。行が無ければ None。クエリ1本。"""
+    return rows.annotate(**usage).values(*usage).first()
+
+
+class _Ordered(Protocol):
+    id: int | None
+    display_order: int
+
+
+def _write_display_orders(
+    model: type[orm_models.League] | type[orm_models.Team],
+    rows: QuerySet[Any],
+    items: Sequence[_Ordered],
+    not_found: Callable[[int | None], DomainError],
+) -> None:
+    """範囲の行（`rows`）のうち `items` の表示順だけを書く（W3 T8）。読む1本と、変わった行の `bulk_update`。
+
+    `items` に範囲の外の id（id の無い行を含む）が1つでもあれば `not_found` の例外で、何も書かない。
+    """
+    orders = {item.id: item.display_order for item in items}
+    found = list(rows.filter(id__in=[i for i in orders if i is not None]).only("id", "display_order"))
+    missing = set(orders) - {row.id for row in found}
+    if missing:
+        raise not_found(next(iter(missing)))
+    changed = [row for row in found if row.display_order != orders[row.id]]
+    for row in changed:
+        row.display_order = orders[row.id]
+    if changed:
+        model.objects.bulk_update(changed, ["display_order"])
+
+
+def _name_taken(rows: QuerySet[Any], name: str, own_id: int | None) -> bool:
+    """範囲の行（`rows`）に、自分（`own_id`）以外で同じ名前の行があるか。"""
+    same = rows.filter(name=name)
+    if own_id is not None:
+        same = same.exclude(id=own_id)
+    return same.exists()
+
+
+def duplicate_team_name(name: str) -> DuplicateName:
+    """チーム名の重複の例外（文言の出典）。"""
+    return DuplicateName(f"同じ名前のチーム「{name}」がすでにあります。")
+
+
+def ensure_team_name_free(teams: QuerySet[orm_models.Team], name: str, own_id: int | None) -> None:
+    """`teams`（範囲の実データのチーム）に、自分（`own_id`）以外で同じ名前のチームがあれば `DuplicateName`。
+
+    チーム名の一意（ワークスペースの中。W3 #79）の検査の**出典はここだけ**で、`DjangoTeamRepository.save` と
+    管理画面のチームのフォーム（`admin.TeamForm`・リーグの変更画面のインライン）が同じ関数を通す。
+    チームの帰属はリーグ経由なので DB の一意制約では書けない。
+    """
+    if _name_taken(teams, name, own_id):
+        raise duplicate_team_name(name)
+
+
+def _violates_unique(error: IntegrityError, model: type[models.Model], constraint_names: Sequence[str]) -> bool:
+    """`error` が `model` の一意制約（`constraint_names`）の違反か。
+
+    制約の出典は ORM の `Meta.constraints`（0076）。SQLite は違反の文言に制約名ではなく列（「表.列, 表.列」）を
+    出すので、制約名と、制約の列から組み立てた文言のどちらかを含むかで見る。
+    """
+    message = str(error)
+    for constraint in model._meta.constraints:
+        if constraint.name not in constraint_names or not isinstance(constraint, models.UniqueConstraint):
+            continue
+        fields = [model._meta.get_field(name) for name in constraint.fields]
+        columns = ", ".join(
+            f"{model._meta.db_table}.{field.column}" for field in fields if isinstance(field, models.Field)
+        )
+        if constraint.name in message or columns in message:
+            return True
+    return False
+
+
+# 名前の一意制約（0076 と、ペナントの世界の中の一意）。
+# 保存の前の確認をすり抜けた同時の書き込みは、これで `DuplicateName` に訳す
+_LEAGUE_NAME_CONSTRAINTS = ("unique_workspace_league_name", "unique_world_league_name")
+_STADIUM_NAME_CONSTRAINTS = ("unique_workspace_stadium_name",)
+
+
 class DjangoLeagueRepository:
-    """LeagueRepository の Django ORM 実装。範囲（`WorldScope`）を必須で受け取る。"""
+    """LeagueRepository の Django ORM 実装。範囲（`WorldScope`）を必須で受け取る。
+
+    名前の一意（範囲の中）は2段で守る: 保存の前に範囲の中の同名を確かめ（ふだんはここで `DuplicateName`）、
+    確かめた後の同時の書き込みで DB の一意制約に当たったら、その `IntegrityError` を `DuplicateName` に訳す。
+    """
 
     def __init__(self, scope: WorldScope) -> None:
         self._scope = scope
@@ -1439,22 +1694,72 @@ class DjangoLeagueRepository:
         # タブ・チーム一覧の並びが、この順に揃う
         return [self._to_domain(row) for row in leagues_in(self._scope).order_by("display_order", "name")]
 
+    @transaction.atomic
     def save(self, league: League) -> League:
-        """リーグを保存する。新しいリーグは範囲の世界に属する。範囲の外のリーグには書けない。"""
+        """リーグを保存する。新しいリーグは範囲の世界に属する。範囲の外のリーグには書けない。
+
+        範囲の中に同じ名前のリーグがあれば `DuplicateName` で、何も書かない。
+        """
         if league.id is not None and not leagues_in(self._scope).filter(id=league.id).exists():
             raise LeagueNotFound(f"リーグが見つかりません（id={league.id}）。")
-        row, _ = orm_models.League.objects.update_or_create(  # type: ignore[misc]
-            id=league.id,
-            defaults={
-                "name": league.name,
-                "world_id": self._scope.world_id,
-                "display_order": league.display_order,
-                **foreign_rule_values(league.foreign_rules),
-                "registered_player_limit": league.registered_player_limit,
-            },
-        )
+        if _name_taken(leagues_in(self._scope), league.name, league.id):
+            raise self._duplicate(league.name)
+        defaults: dict[str, object] = {
+            "name": league.name,
+            "display_order": league.display_order,
+            **foreign_rule_values(league.foreign_rules),
+            "registered_player_limit": league.registered_player_limit,
+        }
+        if league.id is None:
+            # 帰属は作るときに決め、既存のリーグの workspace・world は書き換えない。
+            # 実データのリーグは範囲のワークスペースに、ペナントのリーグは世界（経由でワークスペース）に属す
+            if self._scope.world_id is None:
+                defaults["workspace_id"] = self._scope.workspace_id
+                defaults["world_id"] = None
+            else:
+                defaults["workspace_id"] = None
+                defaults["world_id"] = self._scope.world_id
+        try:
+            # 違反しても外側のトランザクションを使い続けられるよう、書き込みだけをセーブポイントで包む
+            with transaction.atomic():
+                row, _ = orm_models.League.objects.update_or_create(  # type: ignore[misc]
+                    id=league.id,
+                    defaults=defaults,
+                )
+        except IntegrityError as error:
+            if _violates_unique(error, orm_models.League, _LEAGUE_NAME_CONSTRAINTS):
+                raise self._duplicate(league.name) from None
+            raise
         league.id = row.id
         return league
+
+    @transaction.atomic
+    def save_display_orders(self, leagues: Sequence[League]) -> None:
+        """渡したリーグの表示順だけを書く（W3 T8）。範囲の外のリーグがあれば `LeagueNotFound` で何も書かない。"""
+        _write_display_orders(
+            orm_models.League,
+            leagues_in(self._scope),
+            leagues,
+            lambda league_id: LeagueNotFound(f"リーグが見つかりません（id={league_id}）。"),
+        )
+
+    @transaction.atomic
+    def delete(self, league_id: int) -> None:
+        """リーグを消す。範囲の外は `LeagueNotFound`、チームがあれば `NotDeletable`（何も消さない）。
+
+        数を読む → domain の規則（`league_deletion_blocker`）→ 範囲で絞った1行を消す、を1つのトランザクションで行う。
+        """
+        rows = leagues_in(self._scope).filter(id=league_id)
+        counts = usage_counts(rows, league_usage())
+        if counts is None:
+            raise LeagueNotFound(f"リーグが見つかりません（id={league_id}）。")
+        if (reason := league_deletion_blocker(counts["team_count"])) is not None:
+            raise NotDeletable(reason)
+        rows.delete()
+
+    @staticmethod
+    def _duplicate(name: str) -> DuplicateName:
+        return DuplicateName(f"同じ名前のリーグ「{name}」がすでにあります。")
 
     @staticmethod
     def _to_domain(row: orm_models.League) -> League:
@@ -1469,8 +1774,94 @@ class DjangoLeagueRepository:
         )
 
 
-# 世界に属する行を消す順（子から親へ）。(モデル, そのモデルから League へ至る道)。
-# 世界の削除は Django の CASCADE の collector に任せない。打席などは1シーズンで数十万行
+class DjangoStadiumRepository:
+    """StadiumRepository の Django ORM 実装。**実データの範囲だけ**で組み立てる（ペナントの範囲なら `InvalidWorld`）。
+
+    球場はワークスペースに直属し、そのワークスペースのペナントの世界と共有する（2026-10-25 決定）。読み書きは
+    範囲の球場（`stadiums_in`）に絞り、ほかのワークスペースの球場の id は `StadiumNotFound`。
+    名前の一意は `DjangoLeagueRepository` と同じ2段（保存の前の確認と、一意制約の違反の訳し）で守る。
+    """
+
+    def __init__(self, scope: WorldScope) -> None:
+        if scope.is_pennant:
+            raise InvalidWorld("球場は実データの範囲で読み書きします。ペナントの世界の範囲は渡せません。")
+        self._scope = scope
+
+    def find_by_id(self, stadium_id: int) -> Stadium:
+        try:
+            row = stadiums_in(self._scope).get(id=stadium_id)
+        except orm_models.Stadium.DoesNotExist:
+            raise StadiumNotFound(f"球場が見つかりません（id={stadium_id}）。") from None
+        return self._to_domain(row)
+
+    @transaction.atomic
+    def save(self, stadium: Stadium) -> Stadium:
+        """球場を保存する。新しい球場は範囲のワークスペースに属する（既存の球場のワークスペースは書き換えない）。"""
+        rows = stadiums_in(self._scope)
+        if stadium.id is not None and not rows.filter(id=stadium.id).exists():
+            raise StadiumNotFound(f"球場が見つかりません（id={stadium.id}）。")
+        if _name_taken(rows, stadium.name, stadium.id):
+            raise self._duplicate(stadium.name)
+        profile = stadium.profile
+        values: dict[str, Any] = {
+            "name": stadium.name,
+            "city": profile.city,
+            "capacity": profile.capacity,
+            "surface": profile.surface,
+            "roof": profile.roof,
+            "opened_year": profile.opened_year,
+        }
+        try:
+            with transaction.atomic():
+                if stadium.id is None:
+                    stadium.id = orm_models.Stadium.objects.create(workspace_id=self._scope.workspace_id, **values).id
+                else:
+                    rows.filter(id=stadium.id).update(**values)
+        except IntegrityError as error:
+            if _violates_unique(error, orm_models.Stadium, _STADIUM_NAME_CONSTRAINTS):
+                raise self._duplicate(stadium.name) from None
+            raise
+        return stadium
+
+    @transaction.atomic
+    def delete(self, stadium_id: int) -> None:
+        """球場を消す。範囲の外は `StadiumNotFound`、本拠地にしているチーム（世界の球団を含む）があれば
+        `NotDeletable`。
+
+        数を読む → domain の規則（`stadium_deletion_blocker`）→ 範囲で絞った1行を消す、を1つのトランザクションで行う。
+        """
+        rows = stadiums_in(self._scope).filter(id=stadium_id)
+        counts = usage_counts(rows, stadium_usage(self._scope))
+        if counts is None:
+            raise StadiumNotFound(f"球場が見つかりません（id={stadium_id}）。")
+        reason = stadium_deletion_blocker(counts["real_home_team_count"], counts["world_home_team_count"])
+        if reason is not None:
+            raise NotDeletable(reason)
+        rows.delete()
+
+    @staticmethod
+    def _duplicate(name: str) -> DuplicateName:
+        return DuplicateName(f"同じ名前の球場「{name}」がすでにあります。")
+
+    @staticmethod
+    def _to_domain(row: orm_models.Stadium) -> Stadium:
+        return Stadium(id=row.id, name=row.name, profile=stadium_profile_of(row))
+
+
+def stadium_profile_of(row: orm_models.Stadium) -> StadiumProfile:
+    """球場の行の属性（所在地・収容人数・グラウンド・屋根・開場年）。リポジトリと参照クエリが同じ変換を使う。"""
+    return StadiumProfile(
+        city=row.city,
+        capacity=row.capacity,
+        surface=row.surface,
+        opened_year=row.opened_year,
+        roof=row.roof,
+    )
+
+
+# 範囲（世界・ワークスペースの実データ）に属する行を消す順（子から親へ）。(モデル, そのモデルから League へ至る道)。
+# 世界の削除（`DjangoWorldRepository.delete`）とワークスペースの削除（`DjangoWorkspaceRepository.delete`）が使う。
+# どちらも Django の CASCADE の collector に任せない。打席などは1シーズンで数十万行
 # あり、collector は消す行を Python に集めてしまうため。ここに挙げたモデルと、選手・球団・
 # リーグ・世界は、`tests/integration/test_world_isolation.py` の分類表が「世界に属する」と
 # したものと一致することを検査している（足したモデルを消し忘れると、そのテストが落ちる）。
@@ -1483,14 +1874,17 @@ def closed_years(scope: WorldScope, years: Iterable[int]) -> list[int]:
 
     締めたかの判定は domain の `is_season_closed`（翌年の能力があるか）。締めた年の試合（`DjangoGameRepository`）と
     人気（`DjangoPopularityRepository`）を書かないための検査が共有する。
+
+    世界の行は範囲のワークスペースの台帳から引く（ほかのワークスペースの世界の行を読まない）。引けなければ範囲の
+    取り違え（ほかのワークスペースの世界）なので、検査を飛ばさずに `WorldNotFound` で拒む。
     """
     world_id = scope.world_id
     wanted = set(years)
     if world_id is None or not wanted:
         return []
-    start_year = orm_models.PennantWorld.objects.filter(id=world_id).values_list("start_year", flat=True).first()
+    start_year = worlds_in(scope.workspace_id).filter(id=world_id).values_list("start_year", flat=True).first()
     if start_year is None:
-        return []
+        raise WorldNotFound(f"世界が見つかりません（id={world_id}）。")
     # 翌年の能力の有無は年ごとの exists（最初の1行で止まる。ふつうは1年ぶんの1クエリ）
     return sorted(
         year
@@ -1503,7 +1897,7 @@ def closed_years(scope: WorldScope, years: Iterable[int]) -> list[int]:
     )
 
 
-_WORLD_ROWS_CHILD_FIRST: tuple[tuple[type[models.Model], str], ...] = (
+_SCOPE_ROWS_CHILD_FIRST: tuple[tuple[type[models.Model], str], ...] = (
     # ドラフト会議の記録は世界を直接指し、行動と人数の幅は球団を指すので、球団を消す前に消す（行から先に）
     (orm_models.PennantDraftAction, "draft"),
     (orm_models.PennantDraftSlot, "draft"),
@@ -1522,10 +1916,8 @@ _WORLD_ROWS_CHILD_FIRST: tuple[tuple[type[models.Model], str], ...] = (
     (orm_models.PennantSalaryContract, "player__stints__team__league"),
     # 手動のチケットの値段も球団を指すので、球団を消す前に消す（#208 E2）
     (orm_models.PennantTicketPrice, "team__league"),
-    # 首脳陣の人は就任をたどって世界が決まるので、就任より先に消す
-    # （SQLite の外部キーはトランザクションの終わりで検査する）。
-    # 就任は球団を指すので、球団を消す前に消す（#210 M1）
-    (orm_models.PennantStaffMember, "tenures__team__league"),
+    # 首脳陣の就任は球団を指すので、球団を消す前に消す（#210 M1）。人は就任をたどって範囲が決まるので、選手と
+    # 同じく就任を消す前に id を控え、就任の後に消す（`_staff_member_ids`。指す側＝就任を先に消す順を守る）
     (orm_models.PennantStaffTenure, "team__league"),
     # 編成と戦力外の指名は選手を指すので、選手を消す前に消す（行から先に）
     (orm_models.PennantClubPlanEntry, "plan__team__league"),
@@ -1554,7 +1946,146 @@ _WORLD_ROWS_CHILD_FIRST: tuple[tuple[type[models.Model], str], ...] = (
     (orm_models.Captaincy, "team__league"),
     (orm_models.PlayerStint, "team__league"),
 )
+# 世界を直接指すモデル（ドラフト会議）。League を通らないので `world_direct_condition` で絞る
+# （道は世界を持つモデルまで）
+_WORLD_DIRECT_MODELS: frozenset[type[models.Model]] = frozenset(
+    {orm_models.PennantDraft, orm_models.PennantDraftSlot, orm_models.PennantDraftAction}
+)
+
+
+def _scope_rows_condition(model: type[models.Model], route: str, scope: WorldScope) -> Q:
+    """`_SCOPE_ROWS_CHILD_FIRST` の1行の、範囲で消す行の条件。
+
+    世界を直接指すモデルは、実データの範囲では何にも当たらない。
+    """
+    if model in _WORLD_DIRECT_MODELS:
+        return world_direct_condition(route, scope)
+    return world_condition(route, scope)
+
+
 _PLAYER_DELETE_CHUNK = 500
+
+
+def _staff_member_ids(scope: WorldScope) -> list[int]:
+    """範囲の首脳陣の人の id（#210 M1）。人は就任をたどって範囲が決まるので、就任を消す前に控える。
+
+    人は世界ごとに作る（世界をまたいで就任しない）ので、範囲の就任の人はすべて消してよい。数は球団 × 締めた回数まで。
+    """
+    return list(staff_tenures_in(scope).values_list("member_id", flat=True).distinct())
+
+
+def _delete_staff_members(member_ids: list[int]) -> None:
+    """控えた首脳陣の人を消す（就任を消した後に呼ぶ）。
+
+    空でもクエリを1本出す（`id IN ()` は Django がクエリごと省く）。削除のクエリ数を首脳陣の有無によらず一定にする
+    （`DeletionQueryCountTest`）。
+    """
+    condition = Q(id__in=member_ids) if member_ids else Q(pk__isnull=True)
+    orm_models.PennantStaffMember.objects.filter(condition)._raw_delete(orm_models.PennantStaffMember.objects.db)
+
+
+# ワークスペースの削除で、範囲の行（`_SCOPE_ROWS_CHILD_FIRST`）と選手を消した後に消す行（子から親へ）。
+# (モデル, そのモデルのワークスペースの id の列への道)。どれも件数の少ない表で、範囲で絞って `_raw_delete` で消す
+# （collector を通さない）。担当と招待の担当チームの中間表は、指すチーム・招待より先に消す。
+# `tests/integration/test_workspace_delete.py` が、分類表のモデル（世界を除く）と多対多の中間表がすべて、
+# `_SCOPE_ROWS_CHILD_FIRST`・選手・ここのどれかに入っていることを検査する。
+_WORKSPACE_ROWS_CHILD_FIRST: tuple[tuple[type[models.Model], str], ...] = (
+    (orm_models.Team.managers.through, "team__league__workspace_id"),
+    (orm_models.WorkspaceInvitation.teams.through, "workspaceinvitation__workspace_id"),
+    (orm_models.Team, "league__workspace_id"),
+    (orm_models.League, "workspace_id"),
+    (orm_models.Stadium, "workspace_id"),
+    (orm_models.WorkspaceInvitation, "workspace_id"),
+    (orm_models.WorkspaceEditor, "workspace_id"),
+    (orm_models.Workspace, "id"),
+)
+# 消す行を、消さない行（ほかのワークスペース・世界）が指しうる SET_NULL の参照。`_raw_delete` は on_delete を
+# 働かせないので、Django の SET_NULL と同じく先に外す（管理画面の直書きなどで、ほかのワークスペースのチームが
+# このワークスペースの球場を本拠地にしていることがある）。(モデル, 外す列, 指す先のワークスペースの id への道)。
+# `tests/integration/test_workspace_delete.py` が、消す表を指す SET_NULL の参照がすべてここにあることを検査する。
+_WORKSPACE_DETACHED_REFERENCES: tuple[tuple[type[models.Model], str, str], ...] = (
+    (orm_models.Team, "home_stadium", "home_stadium__workspace_id"),
+    (orm_models.PennantWorld, "managed_team", "managed_team__league__workspace_id"),
+    (orm_models.PennantClubPlan, "closer", "closer__stints__team__league__workspace_id"),
+)
+
+
+def _workspace_deleted_models() -> list[type[models.Model]]:
+    """ワークスペースの削除で消すモデル（消す順）: 範囲の行 → 選手・首脳陣の人 → ワークスペースの行。"""
+    return [
+        *(model for model, _ in _SCOPE_ROWS_CHILD_FIRST),
+        orm_models.Player,
+        orm_models.PennantStaffMember,
+        *(model for model, _ in _WORKSPACE_ROWS_CHILD_FIRST),
+    ]
+
+
+def _workspace_deleted_rows(workspace_id: int) -> dict[type[models.Model], Q]:
+    """消すモデルごとの、消す行の条件（そのモデルから見た `Q`）。消すときと同じ絞り方。"""
+    scope = WorldScope.real(workspace_id)
+    conditions: dict[type[models.Model], Q] = {
+        model: _scope_rows_condition(model, route, scope) for model, route in _SCOPE_ROWS_CHILD_FIRST
+    }
+    conditions[orm_models.Player] = Q(pk__in=players_in(scope).values("pk"))
+    conditions[orm_models.PennantStaffMember] = Q(pk__in=staff_tenures_in(scope).values("member_id"))
+    conditions.update({model: Q(**{column: workspace_id}) for model, column in _WORKSPACE_ROWS_CHILD_FIRST})
+    return conditions
+
+
+def _workspace_incoming_references() -> list[tuple[type[models.Model], models.Field]]:
+    """消すモデルを指す外部キーのうち、空にして外すもの（`_WORKSPACE_DETACHED_REFERENCES`）を除いたすべて。
+
+    手で並べず、全アプリのモデル（多対多の中間表を含む）のメタ情報から導く（モデルや外部キーを足しても検査が漏れない）。
+    消さない行がこれで消す行を指していると、`_raw_delete` の後に指す先が無くなり、コミットの外部キーの検査で落ちる。
+    """
+    deleted = set(_workspace_deleted_models())
+    detached = {(model, column) for model, column, _ in _WORKSPACE_DETACHED_REFERENCES}
+    return [
+        (model, field)
+        for model in apps.get_models(include_auto_created=True)
+        for field in model._meta.concrete_fields
+        if field.is_relation and field.related_model in deleted and (model, field.name) not in detached
+    ]
+
+
+def _model_label(model: type[models.Model]) -> str:
+    """利用者に見せるモデルの名前。多対多の中間表は、それを持つモデルの名前（「チーム」「ワークスペースへの招待」）。"""
+    owner = model._meta.auto_created
+    return str((owner if isinstance(owner, type) else model)._meta.verbose_name)
+
+
+def _row_id_column(model: type[models.Model]) -> str:
+    """利用者に見せる行の id の列。多対多の中間表は、それを持つモデルの行の id（管理画面でその行を開けるように）。"""
+    owner = model._meta.auto_created
+    if isinstance(owner, type):
+        for field in model._meta.concrete_fields:
+            if field.is_relation and field.related_model is owner:
+                return field.attname
+    return "pk"
+
+
+def _outside_reference_blocker(workspace_id: int) -> str | None:
+    """消さない行（ほかのワークスペースとその世界の行）が、消す行を指していれば、消せない理由。
+
+    参照の種類ごとに1本（行数によらない）。空にして外す参照（本拠地・受け持つ球団・編成の抑え）は見ない
+    （2026-10-25 ユーザー決定: 空にできる参照は空にして消し、空にできない参照は消す前に拒む）。
+    """
+    conditions = _workspace_deleted_rows(workspace_id)
+    for model, field in _workspace_incoming_references():
+        target = field.related_model
+        assert isinstance(target, type)
+        rows = model._default_manager.filter(
+            **{f"{field.attname}__in": target._default_manager.filter(conditions[target]).values("pk")}
+        )
+        if model in conditions:
+            rows = rows.exclude(conditions[model])
+        found = rows.values_list(_row_id_column(model), flat=True).first()
+        if found is not None:
+            return (
+                f"ほかのワークスペースの{_model_label(model)}（id={found}）がこのワークスペースの"
+                f"{_model_label(target)}を指しているため削除できません。運営者に連絡してください。"
+            )
+    return None
 
 
 _RATING_COLUMNS = {
@@ -2555,61 +3086,97 @@ class DjangoDraftLotteryRepository:
 
 
 class DjangoWorldRepository:
-    """WorldRepository の Django ORM 実装。世界の台帳で、範囲は持たない。"""
+    """WorldRepository の Django ORM 実装。世界の台帳を、ワークスペース（必須）で絞って読み書きする。
+
+    ほかのワークスペースの世界の id は、読んでも消しても `WorldNotFound`。保存もそのワークスペースの世界にしか
+    書かない（`World.scope` のワークスペースは、この台帳が書いた行のものになる）。
+    """
+
+    def __init__(self, workspace_id: int) -> None:
+        self._workspace_id = workspace_id
 
     def find_by_id(self, world_id: int) -> World:
         try:
-            row = orm_models.PennantWorld.objects.get(id=world_id)
+            row = worlds_in(self._workspace_id).get(id=world_id)
         except orm_models.PennantWorld.DoesNotExist:
             raise WorldNotFound(f"世界が見つかりません（id={world_id}）。") from None
         return self._to_domain(row)
 
     def find_all(self) -> list[World]:
-        return [self._to_domain(row) for row in orm_models.PennantWorld.objects.all()]
+        return [self._to_domain(row) for row in worlds_in(self._workspace_id)]
 
-    def count_by_owner(self, owner_id: int) -> int:
-        return orm_models.PennantWorld.objects.filter(owner_id=owner_id).count()
+    def usage(self) -> WorldUsage:
+        """このワークスペースの世界ごとの球団の数を1クエリで数え、使用量にする（見込みの式はドメイン）。
+
+        台帳（`worlds_in`）で絞るので、ほかのワークスペースの世界は数えない。作成者は問わない。
+        """
+        team_counts = (
+            worlds_in(self._workspace_id)
+            .order_by()
+            .values("id")  # 世界ごとに数える（GROUP BY を世界の id だけにする）
+            .annotate(team_count=Count("leagues__teams"))
+            .values_list("team_count", flat=True)
+        )
+        return WorldUsage.of(team_counts)
 
     def save(self, world: World) -> World:
-        row, _ = orm_models.PennantWorld.objects.update_or_create(  # type: ignore[misc]
-            id=world.id,
-            defaults={
-                "name": world.name,
-                "owner_id": world.owner_id,
-                "seed": world.seed,
-                "managed_team_id": world.managed_team_id,
-                "start_year": world.start_year,
-                "postseason_format": world.postseason_format.value,
-                "draft_order_rule": world.draft_order_rule.value,
-            },
-        )
-        world.id = row.id
+        """このワークスペースに世界を書く。
+
+        - ワークスペースの無い世界・ほかのワークスペースの世界は `InvalidWorld`（何も書かない）。
+        - id のある世界は、**このワークスペースの台帳にある行だけ**を更新する。無ければ `WorldNotFound`
+          （`update_or_create(id=...)` にすると、ほかのワークスペースの世界の id を渡されたときに書き換えてしまう）。
+        """
+        if world.workspace_id is None:
+            raise InvalidWorld("世界はワークスペースに属している必要があります。")
+        if world.workspace_id != self._workspace_id:
+            raise InvalidWorld("ほかのワークスペースの世界は保存できません。")
+        fields = {
+            "name": world.name,
+            "owner_id": world.owner_id,
+            "seed": world.seed,
+            "managed_team_id": world.managed_team_id,
+            "start_year": world.start_year,
+            "postseason_format": world.postseason_format.value,
+            "draft_order_rule": world.draft_order_rule.value,
+        }
+        if world.id is None:
+            row = orm_models.PennantWorld.objects.create(workspace_id=self._workspace_id, **fields)
+            world.id = row.id
+            return world
+        # 絞った台帳の行だけを更新する（1クエリ。他所の世界の id なら0行で、何も変えない）
+        if not worlds_in(self._workspace_id).filter(id=world.id).update(**fields):
+            raise WorldNotFound(f"世界が見つかりません（id={world.id}）。")
         return world
 
     @transaction.atomic
     def delete(self, world_id: int) -> None:
-        """世界と、属する行をすべて消す。子のテーブルから、範囲で絞って順に消す。"""
-        if not orm_models.PennantWorld.objects.filter(id=world_id).exists():
+        """世界と、属する行をすべて消す。子のテーブルから、範囲で絞って順に消す。
+
+        ほかのワークスペースの世界の id は `WorldNotFound` で、何も消さない。
+        """
+        if not worlds_in(self._workspace_id).filter(id=world_id).exists():
             raise WorldNotFound(f"世界が見つかりません（id={world_id}）。")
-        scope = WorldScope.pennant(world_id)
+        scope = WorldScope.pennant(self._workspace_id, world_id)
 
         # 選手は在籍をたどって世界が決まるので、在籍を消す前に控えておく
         player_ids = list(players_in(scope).values_list("id", flat=True))
+        staff_ids = _staff_member_ids(scope)
 
         # 孫から順に消し終えているので、CASCADE や PROTECT の検査に頼らず行だけを消せる
         # （_raw_delete は collector を通さない。Django の非公開 API だが、数十万行を
         # Python に集めずに済ませる手段が他に無い）
-        for model, route in _WORLD_ROWS_CHILD_FIRST:
+        for model, route in _SCOPE_ROWS_CHILD_FIRST:
             manager = model._default_manager
-            manager.filter(world_condition(route, scope))._raw_delete(manager.db)
+            manager.filter(_scope_rows_condition(model, route, scope))._raw_delete(manager.db)
         for start in range(0, len(player_ids), _PLAYER_DELETE_CHUNK):
             chunk = player_ids[start : start + _PLAYER_DELETE_CHUNK]
             orm_models.Player.objects.filter(id__in=chunk)._raw_delete(orm_models.Player.objects.db)
+        _delete_staff_members(staff_ids)
 
         # 球団・リーグ・世界は数が少ないので、通常の削除でよい（担当者や受け持ちの参照も外れる）
         teams_in(scope).delete()
         leagues_in(scope).delete()
-        orm_models.PennantWorld.objects.filter(id=world_id).delete()
+        worlds_in(self._workspace_id).filter(id=world_id).delete()
 
     @staticmethod
     def _to_domain(row: orm_models.PennantWorld) -> World:
@@ -2620,6 +3187,220 @@ class DjangoWorldRepository:
             start_year=row.start_year,
             owner_id=row.owner_id,
             managed_team_id=row.managed_team_id,
+            workspace_id=row.workspace_id,
             postseason_format=PostseasonFormat(row.postseason_format),
             draft_order_rule=DraftOrderRule(row.draft_order_rule),
         )
+
+
+# --- ワークスペースそのものの台帳（W4。#80）---
+
+
+def _real_team_ids(workspace_id: int) -> set[int]:
+    """そのワークスペースの実データのチームの id（担当を読み書きしてよいチーム）。"""
+    return set(teams_in(WorldScope.real(workspace_id)).values_list("id", flat=True))
+
+
+class DjangoWorkspaceRepository:
+    """WorkspaceRepository の Django ORM 実装。範囲を取らない台帳（id・持ち主からワークスペースを引く）。
+
+    メンバーの保存先は既存の表のまま: 編集者は `WorkspaceEditor`、チーム担当は `Team.managers` の中間表。
+    **担当の中間表で読み書きするのは、このワークスペースの実データのチーム（`teams_in(WorldScope.real(ws))`）の
+    行だけ**（ほかのワークスペースのチームやペナントの世界の球団の担当には触れない）。管理画面で付けた重なった行
+    （持ち主に担当の行など）は、読むときに `members_from_rows` が上の役割だけを残し、保存で消える。
+    削除（`delete`）だけは中のデータも消すが、そのワークスペースの範囲（`WorldScope.real(ws)`）で絞って消す。
+    """
+
+    def find_by_id(self, workspace_id: int) -> Workspace:
+        row = orm_models.Workspace.objects.filter(id=workspace_id).values(
+            "id", "key", "name", "owner_id", "visibility"
+        )
+        found = row.first()
+        if found is None:
+            raise WorkspaceNotFound(f"ワークスペースが見つかりません（id={workspace_id}）。")
+        editor_ids = orm_models.WorkspaceEditor.objects.filter(workspace_id=workspace_id).values_list(
+            "user_id", flat=True
+        )
+        manager_rows = (
+            orm_models.Team.managers.through.objects.filter(team__in=teams_in(WorldScope.real(workspace_id)))
+            .order_by("team_id", "user_id")
+            .values_list("team_id", "user_id")
+        )
+        editors, assignments = members_from_rows(int(found["owner_id"]), editor_ids, manager_rows)
+        return Workspace(
+            id=int(found["id"]),
+            key=found["key"],
+            name=found["name"],
+            owner_id=int(found["owner_id"]),
+            visibility=Visibility(found["visibility"]),
+            editor_ids=editors,
+            team_assignments=assignments,
+        )
+
+    @transaction.atomic
+    def add(self, workspace: Workspace) -> Workspace:
+        """新しいワークスペースの行と編集者の行を書く。新しいワークスペースにはチームが無いので、担当は持てない。"""
+        if workspace.id is not None:
+            raise InvalidWorkspace("保存済みのワークスペースは追加できません。")
+        workspace.ensure_assignments_within(())
+        row = orm_models.Workspace.objects.create(
+            key=workspace.key,
+            name=workspace.name,
+            owner_id=workspace.owner_id,
+            visibility=workspace.visibility.value,
+        )
+        orm_models.WorkspaceEditor.objects.bulk_create(
+            orm_models.WorkspaceEditor(workspace_id=row.id, user_id=user_id)
+            for user_id in sorted(workspace.editor_ids)
+        )
+        workspace.id = row.id
+        return workspace
+
+    @transaction.atomic
+    def save(self, workspace: Workspace) -> None:
+        """名前・公開範囲と、編集者・担当の行を集約の状態にする（差分だけを書く）。
+
+        検査（行がある・担当チームが範囲の中）をすべて済ませてから書く（途中で止まって半分だけ書かない）。
+        """
+        if workspace.id is None or not orm_models.Workspace.objects.filter(id=workspace.id).exists():
+            raise WorkspaceNotFound(f"ワークスペースが見つかりません（id={workspace.id}）。")
+        workspace_id = workspace.id
+        team_ids = _real_team_ids(workspace_id)
+        workspace.ensure_assignments_within(team_ids)
+
+        orm_models.Workspace.objects.filter(id=workspace_id).update(
+            name=workspace.name, visibility=workspace.visibility.value
+        )
+
+        editors = orm_models.WorkspaceEditor.objects.filter(workspace_id=workspace_id)
+        current_editors = set(editors.values_list("user_id", flat=True))
+        editors.filter(user_id__in=current_editors - workspace.editor_ids).delete()
+        orm_models.WorkspaceEditor.objects.bulk_create(
+            orm_models.WorkspaceEditor(workspace_id=workspace_id, user_id=user_id)
+            for user_id in sorted(workspace.editor_ids - current_editors)
+        )
+
+        through = orm_models.Team.managers.through
+        managers = through.objects.filter(team_id__in=team_ids)
+        current = set(managers.values_list("team_id", "user_id"))
+        wanted = {(team_id, user_id) for user_id, teams in workspace.team_assignments.items() for team_id in teams}
+        stale = current - wanted
+        if stale:
+            condition = Q()
+            for team_id, user_id in stale:
+                condition |= Q(team_id=team_id, user_id=user_id)
+            managers.filter(condition).delete()
+        through.objects.bulk_create(
+            through(team_id=team_id, user_id=user_id) for team_id, user_id in sorted(wanted - current)
+        )
+
+    def count_owned_by(self, owner_id: int) -> int:
+        return orm_models.Workspace.objects.filter(owner_id=owner_id).count()
+
+    @transaction.atomic
+    def delete(self, workspace_id: int) -> None:
+        """ワークスペースと、その実データ・メンバー・招待をすべて消す。子の表から、範囲で絞って順に消す。
+
+        検査（行がある・世界が無い・ほかの範囲にも在籍がある選手がいない・ほかのワークスペースの行が消す行を
+        空にできない外部キーで指していない）をすべて済ませてから消す。クエリの本数は
+        チーム・試合の数によらない（選手だけ500人ずつ）。前例は `DjangoWorldRepository.delete`。
+        """
+        if not orm_models.Workspace.objects.filter(id=workspace_id).exists():
+            raise WorkspaceNotFound(f"ワークスペースが見つかりません（id={workspace_id}）。")
+        if (reason := workspace_deletion_blocker(worlds_in(workspace_id).count())) is not None:
+            raise NotDeletable(reason)
+        scope = WorldScope.real(workspace_id)
+
+        # 選手は在籍をたどって範囲が決まるので、在籍を消す前に控えておく。ほかの範囲（ほかのワークスペース・
+        # 世界）にも在籍がある選手を消すと、そちらの在籍・成績まで消える（`_raw_delete` は連鎖も検査もしない）
+        player_ids = list(players_in(scope).values_list("id", flat=True))
+        staff_ids = _staff_member_ids(scope)
+        shared = (
+            orm_models.PlayerStint.objects.filter(player__in=players_in(scope))
+            .exclude(team__in=teams_in(scope))
+            .values_list("player_id", flat=True)
+            .first()
+        )
+        if shared is not None:
+            raise InvalidWorkspace(
+                f"ほかのワークスペースにも在籍の記録がある選手がいるため削除できません（選手 id={shared}）。"
+            )
+        # 試合の相手など、空にできない参照がワークスペースをまたいでいれば拒む（管理画面の直書きでしか起きない）
+        if (reason := _outside_reference_blocker(workspace_id)) is not None:
+            raise InvalidWorkspace(reason)
+
+        for model, column, target in _WORKSPACE_DETACHED_REFERENCES:
+            model._default_manager.filter(**{target: workspace_id}).update(**{column: None})
+        # 孫から順に消すので、CASCADE や PROTECT の検査に頼らず行だけを消せる（`DjangoWorldRepository.delete` と同じ）
+        for model, route in _SCOPE_ROWS_CHILD_FIRST:
+            manager = model._default_manager
+            manager.filter(_scope_rows_condition(model, route, scope))._raw_delete(manager.db)
+        for start in range(0, len(player_ids), _PLAYER_DELETE_CHUNK):
+            chunk = player_ids[start : start + _PLAYER_DELETE_CHUNK]
+            orm_models.Player.objects.filter(id__in=chunk)._raw_delete(orm_models.Player.objects.db)
+        _delete_staff_members(staff_ids)
+        for model, column in _WORKSPACE_ROWS_CHILD_FIRST:
+            manager = model._default_manager
+            manager.filter(**{column: workspace_id})._raw_delete(manager.db)
+
+
+class DjangoInvitationRepository:
+    """InvitationRepository の Django ORM 実装。範囲を取らない台帳（招待はトークンのダイジェストから引く）。
+
+    担当チームは、招待のワークスペースの実データのチームだけを書ける（ほかのワークスペースのチーム・世界の球団は拒む）。
+    """
+
+    @transaction.atomic
+    def add(self, invitation: Invitation) -> Invitation:
+        if invitation.id is not None:
+            raise InvalidInvitation("保存済みの招待は追加できません。")
+        invitation.ensure_teams_within(_real_team_ids(invitation.workspace_id))
+        row = orm_models.WorkspaceInvitation.objects.create(
+            workspace_id=invitation.workspace_id,
+            token_digest=invitation.token_digest,
+            role=invitation.role.value,
+            expires_at=invitation.expires_at,
+        )
+        row.teams.set(sorted(invitation.team_ids))
+        return replace(invitation, id=row.id)
+
+    def find_by_digest(self, token_digest: str) -> Invitation:
+        row = (
+            orm_models.WorkspaceInvitation.objects.filter(token_digest=token_digest)
+            .values("id", "workspace_id", "token_digest", "role", "expires_at")
+            .first()
+        )
+        if row is None:
+            raise InvalidInvitation(INVITATION_UNAVAILABLE)
+        # 担当チームは招待のワークスペースの実データのチームだけを読む（招待の中身の参照クエリと同じ絞り方。
+        # 発行の後に範囲の外へ出たチームは、消えたチームと同じく招待に残っていない扱い）
+        team_ids = frozenset(
+            orm_models.WorkspaceInvitation.teams.through.objects.filter(
+                workspaceinvitation_id=row["id"], team__in=teams_in(WorldScope.real(int(row["workspace_id"])))
+            ).values_list("team_id", flat=True)
+        )
+        try:
+            return Invitation(
+                id=int(row["id"]),
+                workspace_id=int(row["workspace_id"]),
+                token_digest=row["token_digest"],
+                role=InvitedRole(row["role"]),
+                team_ids=team_ids,
+                expires_at=row["expires_at"],
+            )
+        except (InvalidInvitation, ValueError):
+            # 担当チームがすべて消された「担当チームを編集」の招待は、もう使えない（無い招待と同じ扱い）
+            raise InvalidInvitation(INVITATION_UNAVAILABLE) from None
+
+    def delete(self, workspace_id: int, invitation_id: int) -> None:
+        deleted, _ = orm_models.WorkspaceInvitation.objects.filter(
+            workspace_id=workspace_id, id=invitation_id
+        ).delete()
+        if not deleted:
+            raise InvalidInvitation(INVITATION_UNAVAILABLE)
+
+    def delete_expired(self, workspace_id: int, now: datetime) -> int:
+        _, counts = orm_models.WorkspaceInvitation.objects.filter(
+            workspace_id=workspace_id, expires_at__lte=now
+        ).delete()
+        return counts.get(orm_models.WorkspaceInvitation._meta.label, 0)

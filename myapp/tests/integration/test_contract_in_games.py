@@ -3,8 +3,6 @@
 その年の区分は `Stint.contract_in(年)` が出典で、昇格した年の試合なら出られる。
 """
 
-from django.urls import reverse
-
 from myapp.domain.value_objects import ContractStatus
 from myapp.infrastructure import orm_models
 
@@ -17,7 +15,9 @@ from ..helpers import (
     login_as_manager,
     play_game,
     post_game_scorebook_day_unrecorded,
+    real_scope,
     register_lineup,
+    ws_url,
 )
 from .base import BaseCase
 from .test_team_analysis import AnalysisCase
@@ -124,7 +124,7 @@ class DevelopmentalPlayersCannotPlayTest(_RecordingCase):
 
     def test_a_player_promoted_in_the_year_of_the_game_can_play(self):
         player = self.developmental("昇格した打者", "内野手")
-        build_roster_service().promote_player(self.team.id, player.id, 5, year=2026)
+        build_roster_service(real_scope()).promote_player(self.team.id, player.id, 5, year=2026)
 
         response = self.post(home=[player.id, *self.home[1:]], home_pitcher=self.pitcher.id)
 
@@ -132,7 +132,7 @@ class DevelopmentalPlayersCannotPlayTest(_RecordingCase):
 
     def test_the_year_before_the_promotion_is_still_developmental(self):
         player = self.developmental("昇格前の打者", "内野手")
-        build_roster_service().promote_player(self.team.id, player.id, 5, year=2026)
+        build_roster_service(real_scope()).promote_player(self.team.id, player.id, 5, year=2026)
 
         response = self.post(home=[player.id, *self.home[1:]], home_pitcher=self.pitcher.id, year=2025)
 
@@ -143,7 +143,7 @@ class GameEditCandidatesTest(AnalysisCase):
     """編集画面の選手の候補に、その試合の年に育成の選手を出さない。"""
 
     def roster_names(self, game_id):
-        data = build_recording_service().get_game_edit_data(game_id)
+        data = build_recording_service(real_scope()).get_game_edit_data(game_id)
         return {roster.team_id: [p.name for p in roster.players] for roster in data.rosters}
 
     def make_developmental(self, name, number=120, *, promoted_year=None, before=None):
@@ -177,7 +177,7 @@ class GameEditCandidatesTest(AnalysisCase):
         past = self.make_developmental("過去に出場")
         game = self.game(self.team, self.rival, batting=[(past, self.team, "遊", 0)])
 
-        data = build_recording_service().get_game_edit_data(game.id)
+        data = build_recording_service(real_scope()).get_game_edit_data(game.id)
 
         home = next(r for r in data.rosters if r.team_id == self.team.id)
         self.assertEqual([p.name for p in home.players], ["過去に出場"])
@@ -188,7 +188,7 @@ class GameEditCandidatesTest(AnalysisCase):
         self.make_developmental("画面に出ない育成")
         game = self.game(self.team, self.rival)
 
-        response = self.client.get(reverse("game_edit", args=[game.id]))
+        response = self.client.get(ws_url("game_edit", game.id))
 
         self.assertEqual(response.status_code, 200)
         self.assertNotContains(response, "画面に出ない育成")

@@ -20,9 +20,9 @@ from myapp.domain.pennant.offseason import plan_offseason
 from myapp.domain.pennant.world import league_priority
 from myapp.domain.value_objects import AcquisitionRoute
 from myapp.infrastructure import orm_models
-from myapp.infrastructure.repositories import DjangoWorldRepository
 from myapp.presentation.views import build_pennant_offseason_service, build_pennant_settings_service
 
+from ..helpers import default_workspace, make_editor, world_ledger, world_scope, ws_url
 from .world_case import YEAR, PostseasonWorldCase
 
 DECIDE_RETIREMENTS = "myapp.domain.pennant.offseason.decide_retirements"
@@ -35,24 +35,24 @@ class DraftOrderCase(PostseasonWorldCase):
     @classmethod
     def setUpTestData(cls):
         super().setUpTestData()
-        cls.owner = User.objects.create_user("gm", password="x")
+        cls.owner = make_editor(User.objects.create_user("gm", password="x"))
         orm_models.PennantWorld.objects.filter(id__in=[cls.npb_world, cls.none_world]).update(owner_id=cls.owner.id)
 
     @staticmethod
     def rule_of(world_id) -> DraftOrderRule:
-        return DjangoWorldRepository().find_by_id(world_id).draft_order_rule
+        return world_ledger().find_by_id(world_id).draft_order_rule
 
     def settings_page(self, world_id=None):
-        return self.client.get(reverse("pennant_settings", args=[world_id or self.npb_world]))
+        return self.client.get(ws_url("pennant_settings", world_id or self.npb_world))
 
     def post_rule(self, value, world_id=None):
         return self.client.post(
-            reverse("pennant_draft_order_settings", args=[world_id or self.npb_world]), {"draft_order_rule": value}
+            ws_url("pennant_draft_order_settings", world_id or self.npb_world), {"draft_order_rule": value}
         )
 
     def close(self, world_id):
         with mock.patch(DECIDE_RETIREMENTS, return_value=()):
-            return build_pennant_offseason_service(world_id).close_season(expected_year=YEAR)
+            return build_pennant_offseason_service(world_scope(world_id)).close_season(expected_year=YEAR)
 
     @staticmethod
     def rookies(world_id):
@@ -80,7 +80,7 @@ class SettingsTest(DraftOrderCase):
 
         self.client.force_login(self.owner)
         content = self.settings_page().content.decode()
-        self.assertIn(reverse("pennant_draft_order_settings", args=[self.npb_world]), content)
+        self.assertIn(ws_url("pennant_draft_order_settings", self.npb_world), content)
         self.assertRegex(content, r'value="NPB"[^>]*checked')
         for rule in DraftOrderRule:
             self.assertIn(f'value="{rule.name}"', content)
@@ -102,9 +102,7 @@ class SettingsTest(DraftOrderCase):
         self.client.force_login(self.owner)
         response = self.post_rule("WAIVER")
 
-        self.assertRedirects(
-            response, reverse("pennant_settings", args=[self.npb_world]), fetch_redirect_response=False
-        )
+        self.assertRedirects(response, ws_url("pennant_settings", self.npb_world), fetch_redirect_response=False)
         self.assertIs(self.rule_of(self.npb_world), DraftOrderRule.WAIVER)
         self.assertContains(self.client.get(response["Location"]), "ドラフトの指名順を「完全ウェーバー」にしました。")
         self.assertContains(self.client.get(response["Location"]), "ドラフトの指名順は変わっていません。", count=0)
@@ -117,16 +115,14 @@ class SettingsTest(DraftOrderCase):
             with self.subTest(value=value):
                 response = self.post_rule(value)
                 self.assertRedirects(
-                    response, reverse("pennant_settings", args=[self.npb_world]), fetch_redirect_response=False
+                    response, ws_url("pennant_settings", self.npb_world), fetch_redirect_response=False
                 )
         self.assertIs(self.rule_of(self.npb_world), DraftOrderRule.NPB)
 
     def test_get_goes_back_to_the_settings(self):
         self.client.force_login(self.owner)
-        response = self.client.get(reverse("pennant_draft_order_settings", args=[self.npb_world]))
-        self.assertRedirects(
-            response, reverse("pennant_settings", args=[self.npb_world]), fetch_redirect_response=False
-        )
+        response = self.client.get(ws_url("pennant_draft_order_settings", self.npb_world))
+        self.assertRedirects(response, ws_url("pennant_settings", self.npb_world), fetch_redirect_response=False)
 
 
 class CreateFormTest(DraftOrderCase):
@@ -147,13 +143,13 @@ class CreateFormTest(DraftOrderCase):
             "draft_order_rule": "RANDOM_SNAKE",
         }
         data.update(overrides)
-        return self.client.post(reverse("pennant_index"), data)
+        return self.client.post(ws_url("pennant_index"), data)
 
     def created_rule(self) -> str:
         return orm_models.PennantWorld.objects.get(name="指名順の世界").draft_order_rule
 
     def test_the_form_offers_every_rule_with_the_npb_rule_first(self):
-        response = self.client.get(reverse("pennant_index"))
+        response = self.client.get(ws_url("pennant_index"))
         self.assertEqual(response.context["form"]["draft_order_rule"].value(), "NPB")
         for rule in DraftOrderRule:
             self.assertContains(response, rule.description)
@@ -207,7 +203,7 @@ class CloseSeasonDraftTest(DraftOrderCase):
 
     def test_the_meeting_uses_the_world_rule_and_the_regular_season_order(self):
         """指名順は世界の規則と、締める年の公式戦の最終順位（リーグはその年の優先順）。"""
-        build_pennant_settings_service(self.none_world).change_draft_order_rule(DraftOrderRule.WAIVER)
+        build_pennant_settings_service(world_scope(self.none_world)).change_draft_order_rule(DraftOrderRule.WAIVER)
         with mock.patch(PLAN_OFFSEASON, wraps=plan_offseason) as planned:
             self.close(self.none_world)
 
@@ -226,11 +222,13 @@ class CloseSeasonDraftTest(DraftOrderCase):
 
     def test_a_rule_changed_while_closing_closes_nothing(self):
         """締める計算の間に規則が変わったら、古い規則の新人を書かずに断る（状態の目印に規則を入れた）。"""
-        service = build_pennant_offseason_service(self.none_world)
+        service = build_pennant_offseason_service(world_scope(self.none_world))
         atomic = service._atomic
 
         def racing():
-            build_pennant_settings_service(self.none_world).change_draft_order_rule(DraftOrderRule.ALL_LOTTERY)
+            build_pennant_settings_service(world_scope(self.none_world)).change_draft_order_rule(
+                DraftOrderRule.ALL_LOTTERY
+            )
             return atomic()
 
         service._atomic = racing
@@ -241,7 +239,7 @@ class CloseSeasonDraftTest(DraftOrderCase):
 
     def test_the_offseason_screen_shows_the_pick(self):
         self.close(self.none_world)
-        content = self.client.get(reverse("pennant_offseason", args=[self.none_world, YEAR])).content.decode()
+        content = self.client.get(ws_url("pennant_offseason", self.none_world, YEAR)).content.decode()
         self.assertIn("<th>指名</th>", content)
         self.assertIn('data-testid="rookie-pick">1位<', content)
         self.assertIn('data-testid="rookie-pick">育成1位<', content)
@@ -253,6 +251,8 @@ class CreateCommandTest(DraftOrderCase):
         leagues = orm_models.League.objects.filter(world__isnull=True).values_list("id", flat=True)
         call_command(
             "pennant_create",
+            "--workspace",
+            default_workspace().key,
             "--name",
             "コマンドの世界",
             *[arg for league in leagues for arg in ("--league", str(league))],

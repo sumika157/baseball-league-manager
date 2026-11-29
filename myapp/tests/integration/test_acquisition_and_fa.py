@@ -5,19 +5,22 @@ from datetime import date
 from django.contrib.auth.models import User
 from django.db import connection
 from django.test.utils import CaptureQueriesContext
-from django.urls import reverse
 
 from myapp.admin import FreeAgentDeclarationForm
 from myapp.domain.exceptions import InvalidAcquisition, InvalidFreeAgentDeclaration
-from myapp.domain.pennant.world import WorldScope
 from myapp.domain.value_objects import AcquisitionRoute, FreeAgencyKind, GameStage
 from myapp.infrastructure import orm_models
 from myapp.infrastructure.repositories import DjangoTeamRepository
 
-from ..helpers import TEST_YEAR, build_roster_service, build_team_analysis_service, login_as_manager
+from ..helpers import (
+    TEST_YEAR,
+    build_roster_service,
+    build_team_analysis_service,
+    login_as_manager,
+    real_scope,
+    ws_url,
+)
 from .base import BaseCase
-
-REAL = WorldScope.real()
 
 THIS_YEAR = TEST_YEAR
 DEVELOPMENTAL = "育成"
@@ -29,7 +32,7 @@ class RouteRepositoryTest(BaseCase):
             self.team.id, "山田", 10, "内野手", acquired_via_label="ドラフト", from_year=TEST_YEAR
         )
 
-        stint = DjangoTeamRepository(REAL).find_by_id(self.team.id).current_stint(player)
+        stint = DjangoTeamRepository(real_scope()).find_by_id(self.team.id).current_stint(player)
 
         self.assertIs(stint.acquired_via, AcquisitionRoute.DRAFT)
         self.assertEqual(orm_models.PlayerStint.objects.get(player_id=player.id).acquired_via, "ドラフト")
@@ -37,7 +40,7 @@ class RouteRepositoryTest(BaseCase):
     def test_unknown_route_is_stored_as_null_and_read_back_as_none(self):
         player = self.roster.register_player(self.team.id, "山田", 10, "内野手", from_year=TEST_YEAR)
 
-        stint = DjangoTeamRepository(REAL).find_by_id(self.team.id).current_stint(player)
+        stint = DjangoTeamRepository(real_scope()).find_by_id(self.team.id).current_stint(player)
 
         self.assertIsNone(stint.acquired_via)
         self.assertIsNone(orm_models.PlayerStint.objects.get(player_id=player.id).acquired_via)
@@ -103,7 +106,7 @@ class RouteRepositoryTest(BaseCase):
 
     def test_transfer_as_a_free_agent_after_declaring(self):
         player = self.roster.register_player(self.team.id, "山田", 10, "内野手", from_year=TEST_YEAR)
-        build_roster_service().declare_free_agency(self.team.id, player.id, THIS_YEAR, "国内")
+        build_roster_service(real_scope()).declare_free_agency(self.team.id, player.id, THIS_YEAR, "国内")
 
         self.roster.transfer_player(
             player.id,
@@ -116,7 +119,7 @@ class RouteRepositoryTest(BaseCase):
 
         self.assertEqual(orm_models.PlayerStint.objects.get(player_id=player.id, team=self.rival).acquired_via, "FA")
         # 宣言は選手が持つので、移籍したあとの球団から読んでも残っている
-        moved = DjangoTeamRepository(REAL).find_by_id(self.rival.id).find_player(player.id)
+        moved = DjangoTeamRepository(real_scope()).find_by_id(self.rival.id).find_player(player.id)
         self.assertEqual([d.year for d in moved.fa_declarations], [THIS_YEAR])
 
 
@@ -124,7 +127,7 @@ class DeclarationRepositoryTest(BaseCase):
     def setUp(self):
         super().setUp()
         self.player = self.roster.register_player(self.team.id, "山田", 10, "内野手", from_year=TEST_YEAR)
-        self.roster = build_roster_service()
+        self.roster = build_roster_service(real_scope())
 
     def _declarations(self):
         return list(orm_models.PlayerFreeAgentDeclaration.objects.filter(player_id=self.player.id))
@@ -134,7 +137,7 @@ class DeclarationRepositoryTest(BaseCase):
 
         rows = self._declarations()
         self.assertEqual([(r.year, r.kind) for r in rows], [(THIS_YEAR, "海外")])
-        loaded = DjangoTeamRepository(REAL).find_by_id(self.team.id).find_player(self.player.id)
+        loaded = DjangoTeamRepository(real_scope()).find_by_id(self.team.id).find_player(self.player.id)
         self.assertEqual([(d.year, d.kind) for d in loaded.fa_declarations], [(THIS_YEAR, FreeAgencyKind.OVERSEAS)])
 
     def test_saving_again_does_not_duplicate(self):
@@ -178,7 +181,7 @@ class DeclarationRepositoryTest(BaseCase):
     def test_loading_a_roster_does_not_query_per_player(self):
         def count():
             with CaptureQueriesContext(connection) as captured:
-                DjangoTeamRepository(REAL).find_by_id(self.team.id)
+                DjangoTeamRepository(real_scope()).find_by_id(self.team.id)
             return len(captured)
 
         before = count()
@@ -299,7 +302,7 @@ class DeclarationScreenTest(BaseCase):
     def setUp(self):
         super().setUp()
         self.player = self.roster.register_player(self.team.id, "山田", 10, "内野手", from_year=TEST_YEAR)
-        self.edit_url = reverse("player_edit", args=[self.team.id, self.player.id])
+        self.edit_url = ws_url("player_edit", self.team.id, self.player.id)
 
     def _declarations(self):
         return [
@@ -326,7 +329,7 @@ class DeclarationScreenTest(BaseCase):
 
     def test_removing_from_the_edit_screen(self):
         login_as_manager(self.client, self.team)
-        build_roster_service().declare_free_agency(self.team.id, self.player.id, THIS_YEAR, "国内")
+        build_roster_service(real_scope()).declare_free_agency(self.team.id, self.player.id, THIS_YEAR, "国内")
 
         response = self.client.post(self.edit_url, {"remove_fa": str(THIS_YEAR)})
 
@@ -367,9 +370,9 @@ class DeclarationScreenTest(BaseCase):
         self.assertEqual(self._declarations(), [])
 
     def test_anonymous_sees_no_declaration_controls_on_the_profile(self):
-        build_roster_service().declare_free_agency(self.team.id, self.player.id, THIS_YEAR, "国内")
+        build_roster_service(real_scope()).declare_free_agency(self.team.id, self.player.id, THIS_YEAR, "国内")
 
-        response = self.client.get(reverse("player_detail", args=[self.team.id, self.player.id]))
+        response = self.client.get(ws_url("player_detail", self.team.id, self.player.id))
 
         self.assertNotContains(response, "FA を宣言する")
         self.assertNotContains(response, "取り消す")
@@ -378,10 +381,10 @@ class DeclarationScreenTest(BaseCase):
 class ProfileDisplayTest(BaseCase):
     def setUp(self):
         super().setUp()
-        self.roster = build_roster_service()
+        self.roster = build_roster_service(real_scope())
 
     def _page(self, player):
-        return self.client.get(reverse("player_detail", args=[self.team.id, player.id]))
+        return self.client.get(ws_url("player_detail", self.team.id, player.id))
 
     def test_the_career_row_shows_the_route(self):
         player = self.roster.register_player(
@@ -412,7 +415,7 @@ class ProfileDisplayTest(BaseCase):
             player.id, from_team_id=self.team.id, to_team_id=self.rival.id, number=7, year=THIS_YEAR + 1
         )
 
-        response = self.client.get(reverse("player_detail", args=[self.rival.id, player.id]))
+        response = self.client.get(ws_url("player_detail", self.rival.id, player.id))
 
         self.assertContains(response, f"{THIS_YEAR}年 海外FA")
         self.assertContains(response, ">移籍</span>")
@@ -430,7 +433,7 @@ class MovesDisplayTest(BaseCase):
 
     def setUp(self):
         super().setUp()
-        self.roster = build_roster_service()
+        self.roster = build_roster_service(real_scope())
         # 年を選べるよう、その年に記録済みの試合（先発1人）を作っておく
         self._with_a_recorded_game()
 
@@ -442,7 +445,7 @@ class MovesDisplayTest(BaseCase):
         return created
 
     def _analysis(self, team=None):
-        return build_team_analysis_service().get_analysis((team or self.team).id, year=self.YEAR)
+        return build_team_analysis_service(real_scope()).get_analysis((team or self.team).id, year=self.YEAR)
 
     def _with_a_recorded_game(self):
         from myapp.domain.entities import Game
@@ -460,7 +463,7 @@ class MovesDisplayTest(BaseCase):
             away_score=0,
         )
         game.record_pitching(starter.id, PitchingLine(), team_id=self.team.id, appearance_order=1)
-        DjangoGameRepository(REAL).save(game)
+        DjangoGameRepository(real_scope()).save(game)
 
     def test_joiners_carry_the_route_and_unknown_is_empty(self):
         self._player(self.team, "ドラフト組", 20, self.YEAR, route="ドラフト")
@@ -474,7 +477,7 @@ class MovesDisplayTest(BaseCase):
         self._player(self.team, "ドラフト組", 20, self.YEAR, route="ドラフト")
         self._player(self.team, "経路不明", 21, self.YEAR)
 
-        response = self.client.get(reverse("team_analysis", args=[self.team.id]), {"year": self.YEAR})
+        response = self.client.get(ws_url("team_analysis", self.team.id), {"year": self.YEAR})
 
         self.assertContains(response, "<th>経路</th>")
         self.assertContains(response, "<td>ドラフト</td>")
@@ -530,7 +533,7 @@ class MovesDisplayTest(BaseCase):
     def test_the_departures_table_shows_the_mark(self):
         self._leave_via_fa("国内")
 
-        response = self.client.get(reverse("team_analysis", args=[self.team.id]), {"year": self.YEAR})
+        response = self.client.get(ws_url("team_analysis", self.team.id), {"year": self.YEAR})
 
         self.assertContains(response, ">国内FA</span>")
 

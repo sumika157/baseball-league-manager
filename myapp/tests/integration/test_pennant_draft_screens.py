@@ -10,13 +10,12 @@ from __future__ import annotations
 
 from django.contrib.auth import get_user_model
 from django.contrib.messages import get_messages
-from django.urls import reverse
 
-from myapp.domain.pennant.world import WorldScope
 from myapp.infrastructure import orm_models
 from myapp.infrastructure.repositories import DjangoDraftRepository
 from myapp.presentation.views import build_pennant_draft_service, build_pennant_offseason_service
 
+from ..helpers import default_workspace, make_editor, world_scope, ws_url
 from .world_case import YEAR, PostseasonWorldCase
 
 
@@ -25,27 +24,27 @@ class DraftScreenCase(PostseasonWorldCase):
     def setUpTestData(cls):
         super().setUpTestData()
         users = get_user_model().objects
-        cls.owner = users.create_user(username="draft-owner", password="pw-draft-1")
+        cls.owner = make_editor(users.create_user(username="draft-owner", password="pw-draft-1"))
         cls.other = users.create_user(username="draft-other", password="pw-draft-2")
         orm_models.PennantWorld.objects.filter(id__in=[cls.none_world, cls.npb_world]).update(owner_id=cls.owner.id)
 
     def draft_url(self, year: int = YEAR, world_id: int | None = None) -> str:
-        return reverse("pennant_draft", args=[world_id or self.none_world, year])
+        return ws_url("pennant_draft", world_id or self.none_world, year)
 
     def act_url(self, action: str, year: int = YEAR) -> str:
-        return reverse("pennant_draft_act", args=[self.none_world, year, action])
+        return ws_url("pennant_draft_act", self.none_world, year, action)
 
     def home_url(self) -> str:
-        return reverse("pennant_world", args=[self.none_world])
+        return ws_url("pennant_world", self.none_world)
 
     def last_seq(self) -> int | None:
-        return DjangoDraftRepository(WorldScope.pennant(self.none_world)).last_seq(YEAR)
+        return DjangoDraftRepository(world_scope(self.none_world)).last_seq(YEAR)
 
     def start(self) -> None:
-        build_pennant_draft_service(self.none_world).start(expected_year=YEAR)
+        build_pennant_draft_service(world_scope(self.none_world)).start(expected_year=YEAR)
 
     def view(self):
-        return build_pennant_draft_service(self.none_world).view(expected_year=YEAR)
+        return build_pennant_draft_service(world_scope(self.none_world)).view(expected_year=YEAR)
 
     @staticmethod
     def messages_of(response) -> list[str]:
@@ -82,6 +81,33 @@ class PermissionTest(DraftScreenCase):
         self.assertIn("/accounts/login/", response["Location"])
 
         self.client.force_login(self.other)
+        self.assertEqual(self.client.post(self.act_url("start")).status_code, 403)
+        self.assertIsNone(self.last_seq())
+
+    def test_a_creator_who_lost_the_edit_right_only_reads(self):
+        """会議の操作も世界の書き込み: 作成者で今もワークスペースの全体の編集権を持つ人だけ（W4 の決定1）。
+
+        除名した作成者には操作の導線を出さず、どの操作も 403 で何も書かない。
+        """
+        self.start()
+        seq = self.last_seq()
+        orm_models.WorkspaceEditor.objects.filter(workspace=default_workspace(), user=self.owner).delete()
+        self.client.force_login(self.owner)
+
+        content = self.client.get(self.draft_url()).content.decode()
+        for action in ("nominate", "pass", "delegate", "auto", "reset"):
+            with self.subTest(action=action):
+                self.assertNotIn(self.act_url(action), content, "操作の URL を出さない")
+                response = self.client.post(self.act_url(action), {"expected_seq": seq, "prospect": "1"})
+                self.assertEqual(response.status_code, 403)
+        self.assertNotIn('name="prospect"', content)
+        self.assertEqual(self.last_seq(), seq)
+
+    def test_an_editor_who_did_not_create_the_world_cannot_start(self):
+        """全体の編集者でも、世界を作った人でなければ会議を始められない（世界は作った人のもの）。"""
+        self.client.force_login(make_editor(get_user_model().objects.create_user(username="draft-editor")))
+
+        self.assertNotIn(self.act_url("start"), self.client.get(self.draft_url()).content.decode())
         self.assertEqual(self.client.post(self.act_url("start")).status_code, 403)
         self.assertIsNone(self.last_seq())
 
@@ -210,13 +236,11 @@ class FinishTest(DraftScreenCase):
     def test_after_closing_the_year_goes_to_the_offseason(self):
         """締めた年の会議の URL はオフの結果へ。まだ来ない年は 404。"""
         self.start()
-        service = build_pennant_draft_service(self.none_world)
+        service = build_pennant_draft_service(world_scope(self.none_world))
         service.auto_complete(expected_year=YEAR, expected_seq=self.view().last_seq)
-        build_pennant_offseason_service(self.none_world).close_season(expected_year=YEAR)
+        build_pennant_offseason_service(world_scope(self.none_world)).close_season(expected_year=YEAR)
 
-        self.assertRedirects(
-            self.client.get(self.draft_url()), reverse("pennant_offseason", args=[self.none_world, YEAR])
-        )
+        self.assertRedirects(self.client.get(self.draft_url()), ws_url("pennant_offseason", self.none_world, YEAR))
         self.assertEqual(self.client.get(self.draft_url(YEAR + 2)).status_code, 404)
 
 
@@ -241,7 +265,7 @@ class HomeCardTest(DraftScreenCase):
 
         self.assertIn('id="draft-meeting"', content)
         self.assertIn("あなたの番", content)
-        self.assertNotIn(reverse("pennant_close_season", args=[self.none_world]), content)
+        self.assertNotIn(ws_url("pennant_close_season", self.none_world), content)
 
     def test_others_see_no_card(self):
         self.start()
@@ -253,7 +277,7 @@ class HomeCardTest(DraftScreenCase):
     def test_a_close_refused_by_the_meeting_shows_the_reason(self):
         self.start()
         response = self.client.post(
-            reverse("pennant_close_season", args=[self.none_world]), {"expected_year": YEAR}, follow=True
+            ws_url("pennant_close_season", self.none_world), {"expected_year": YEAR}, follow=True
         )
         self.assertIn("ドラフト会議が途中です", response.content.decode())
 
@@ -289,7 +313,7 @@ class LockedInputsTest(DraftScreenCase):
     def test_the_release_tab_becomes_read_only_after_the_start(self):
         """会議を始めた後は、戦力外の指名を読むだけにして理由を出す（`pre_draft_input_blocker`）。"""
         self.client.force_login(self.owner)
-        url = f"{reverse('pennant_club', args=[self.none_world])}?tab=release"
+        url = f"{ws_url('pennant_club', self.none_world)}?tab=release"
         self.assertIn('value="manual"', self.client.get(url).content.decode())
 
         self.start()
@@ -309,7 +333,9 @@ class SortTest(DraftScreenCase):
         grades = [row.grade.lower_bound for row in default.prospects if not row.is_taken]
         self.assertEqual(grades, sorted(grades, reverse=True))
 
-        by_age = build_pennant_draft_service(self.none_world).view(expected_year=YEAR, sort="age", descending=False)
+        by_age = build_pennant_draft_service(world_scope(self.none_world)).view(
+            expected_year=YEAR, sort="age", descending=False
+        )
         ages = [row.age for row in by_age.prospects if not row.is_taken]
         self.assertEqual(ages, sorted(ages))
         response = self.client.get(f"{self.draft_url()}?sort=age&dir=asc")

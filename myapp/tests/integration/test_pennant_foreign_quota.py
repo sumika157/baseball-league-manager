@@ -12,14 +12,13 @@ from myapp.application.dto import SimulationPlayer, SimulationTeam
 from myapp.application.foreign_quota import ForeignQuotaExemptions, QuotaExemptions
 from myapp.application.pennant_simulation import pool_of
 from myapp.domain.pennant.schedule import AdvanceTarget
-from myapp.domain.pennant.world import WorldScope
 from myapp.domain.simulation.ratings import BatterRatings, PitcherRatings
 from myapp.domain.value_objects import BattingLine, ForeignPlayerRules, Position
 from myapp.infrastructure import orm_models
 from myapp.infrastructure.queries import DjangoServiceHistoryQuery
 from myapp.presentation.views import build_pennant_offseason_service, build_pennant_season_service
 
-from ..helpers import play_game
+from ..helpers import play_game, real_scope, world_scope
 from .test_club_plan import players_of, team_of
 from .test_club_screen import ClubScreenCase
 from .test_pennant_advance import YEAR
@@ -37,7 +36,7 @@ class WorldExemptionTest(HomeCase):
     """世界の範囲の試合だけで取得を数え、9シーズン目（開幕年+8年）に初めて対象外になる。"""
 
     def setUp(self):
-        self.scope = WorldScope.pennant(self.world_a)
+        self.scope = world_scope(self.world_a)
         home, rival = team_of(self.world_a, self.home.name), team_of(self.world_a, self.rival.name)
         self.player_id = players_of(home)[0].id
         make_foreign(self.player_id)
@@ -76,7 +75,7 @@ class WorldExemptionTest(HomeCase):
             self.assertEqual(load.call_count, 1)
 
     def test_the_real_data_does_not_see_the_worlds_players(self):
-        subjects = DjangoServiceHistoryQuery(WorldScope.real()).load_fa_subjects([self.player_id], YEAR + 8)
+        subjects = DjangoServiceHistoryQuery(real_scope()).load_fa_subjects([self.player_id], YEAR + 8)
         self.assertEqual(subjects.subjects, [])
         mine = DjangoServiceHistoryQuery(self.scope).load_fa_subjects([self.player_id], YEAR + 8)
         self.assertEqual([(s.player_id, s.first_stint_year) for s in mine.subjects], [(self.player_id, YEAR)])
@@ -89,7 +88,7 @@ class AdvanceTest(HomeCase):
         original = ForeignQuotaExemptions.for_year
 
         with mock.patch.object(ForeignQuotaExemptions, "for_year", autospec=True, side_effect=original) as for_year:
-            build_pennant_season_service(self.world_a).advance(AdvanceTarget.WEEK)
+            build_pennant_season_service(world_scope(self.world_a)).advance(AdvanceTarget.WEEK)
 
         self.assertEqual(for_year.call_count, 1)
         self.assertEqual(for_year.call_args.args[2], YEAR)
@@ -160,7 +159,7 @@ class ReleaseTest(ScreenCase):
         make_foreign(exempt)
         make_foreign(counted)
         with mock.patch(ENSURE_RELEASABLE) as ensure:
-            build_pennant_offseason_service(self.world_a).set_releases([], expected_year=YEAR)
+            build_pennant_offseason_service(world_scope(self.world_a)).set_releases([], expected_year=YEAR)
         members = {member.player_id: member.counts_as_foreign for member in ensure.call_args.args[1]}
         return exempt, counted, members
 

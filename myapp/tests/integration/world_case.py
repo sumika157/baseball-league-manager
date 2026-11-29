@@ -11,7 +11,6 @@ from unittest.mock import patch
 
 from django.db import transaction
 from django.test import TestCase
-from django.urls import reverse
 
 from myapp.application.dto import LineupSlot, PostseasonAdvanceReport
 from myapp.application.foreign_quota import ForeignQuotaExemptions
@@ -28,7 +27,6 @@ from myapp.infrastructure.repositories import (
     DjangoGameRepository,
     DjangoLeagueRepository,
     DjangoTeamRepository,
-    DjangoWorldRepository,
 )
 from myapp.presentation.views import (
     build_pennant_postseason_service,
@@ -40,10 +38,16 @@ from ..helpers import (
     TEST_YEAR,
     build_roster_service,
     build_scorebook,
+    make_league,
+    make_stadium,
     play_game,
+    real_scope,
     register_lineup,
     register_players,
     to_plate_appearances,
+    world_ledger,
+    world_scope,
+    ws_url,
 )
 from .base import ROSTER_CHECK, BaseCase
 
@@ -88,7 +92,7 @@ class WorldCase(BaseCase):
 
     @classmethod
     def _build_the_real_data_and_the_world(cls) -> None:
-        roster = build_roster_service()
+        roster = build_roster_service(real_scope())
         # --- 実データ。各チームに打者9人と投手1人、記録済みの試合を1つ ---
         cls.real_batters = register_lineup(roster, cls.team, prefix="実打者", first_number=1)
         cls.real_rivals = register_lineup(roster, cls.rival, prefix="実相手", first_number=1)
@@ -104,7 +108,7 @@ class WorldCase(BaseCase):
         )
 
         # --- 世界。分岐してから、世界の側の名前を目印に付け替える ---
-        created = build_pennant_world_service().create_world(
+        created = build_pennant_world_service(real_scope()).create_world(
             name=PENNANT_WORLD,
             owner_id=None,
             source_league_ids=[cls.league.id],
@@ -112,7 +116,7 @@ class WorldCase(BaseCase):
             seed=1,
         )
         cls.world_id = created.world.id
-        cls.scope = WorldScope.pennant(cls.world_id)
+        cls.scope = world_scope(cls.world_id)
         cls._mark_the_world()
         cls._play_a_game_in_the_world()
 
@@ -171,6 +175,8 @@ class WorldCase(BaseCase):
             for team_id, batters in ((cls.pennant_team.id, home_batters), (cls.pennant_rival.id, away_batters))
             for order, player_id in enumerate(batters, start=1)
         ]
+        # 組み立て口の `build_recording_service` は実データの範囲しか受け取らない（ペナントの範囲は InvalidWorld）。
+        # この準備は世界の中に試合を書くので、同じ依存を世界の範囲で直接組み立てる
         recording = GameRecordingService(
             games=games,
             teams=DjangoTeamRepository(cls.scope),
@@ -215,32 +221,32 @@ class WorldCase(BaseCase):
         player_id = stint.player_id
         game = orm_models.Game.objects.filter(home_team__league__world_id=world_id).first()
         urls = [
-            reverse("pennant_world", args=[world_id]),
-            reverse("pennant_standings", args=[world_id]),
-            reverse("pennant_standings_by_year", args=[world_id, YEAR]),
-            reverse("pennant_league_detail", args=[world_id, league.id]),
-            reverse("pennant_league_detail_by_year", args=[world_id, league.id, YEAR]),
-            reverse("pennant_league_titles", args=[world_id, league.id]),
-            reverse("pennant_league_titles_by_year", args=[world_id, league.id, YEAR]),
-            reverse("pennant_league_stats", args=[world_id, league.id]),
-            reverse("pennant_team_list", args=[world_id]),
-            reverse("pennant_game_list", args=[world_id]),
-            reverse("pennant_history", args=[world_id]),
-            reverse("pennant_postseason", args=[world_id]),
-            reverse("pennant_settings", args=[world_id]),
-            reverse("pennant_team_history", args=[world_id, team.id]),
-            *(reverse("pennant_club", args=[world_id]) + f"?tab={tab}" for tab in ("active", "lineup", "pitching")),
-            reverse("pennant_player_list", args=[world_id, team.id]),
-            reverse("pennant_player_detail", args=[world_id, team.id, player_id]),
-            reverse("pennant_analysis_index", args=[world_id]),
+            ws_url("pennant_world", world_id),
+            ws_url("pennant_standings", world_id),
+            ws_url("pennant_standings_by_year", world_id, YEAR),
+            ws_url("pennant_league_detail", world_id, league.id),
+            ws_url("pennant_league_detail_by_year", world_id, league.id, YEAR),
+            ws_url("pennant_league_titles", world_id, league.id),
+            ws_url("pennant_league_titles_by_year", world_id, league.id, YEAR),
+            ws_url("pennant_league_stats", world_id, league.id),
+            ws_url("pennant_team_list", world_id),
+            ws_url("pennant_game_list", world_id),
+            ws_url("pennant_history", world_id),
+            ws_url("pennant_postseason", world_id),
+            ws_url("pennant_settings", world_id),
+            ws_url("pennant_team_history", world_id, team.id),
+            *(ws_url("pennant_club", world_id) + f"?tab={tab}" for tab in ("active", "lineup", "pitching")),
+            ws_url("pennant_player_list", world_id, team.id),
+            ws_url("pennant_player_detail", world_id, team.id, player_id),
+            ws_url("pennant_analysis_index", world_id),
             *(
-                reverse("pennant_team_analysis", args=[world_id, team.id]) + f"?tab={tab}"
+                ws_url("pennant_team_analysis", world_id, team.id) + f"?tab={tab}"
                 for tab in ("depth", "usage", "fa", "stats")
             ),
-            reverse("pennant_team_analysis", args=[world_id, team.id]) + "?tab=stats&pos=pitcher",
+            ws_url("pennant_team_analysis", world_id, team.id) + "?tab=stats&pos=pitcher",
         ]
         if game is not None:
-            urls.append(reverse("pennant_game_detail", args=[world_id, game.id]))
+            urls.append(ws_url("pennant_game_detail", world_id, game.id))
         return urls
 
 
@@ -270,9 +276,9 @@ class PostseasonWorldCase(TestCase):
     def setUpTestData(cls):
         league_ids = []
         for league_index in range(2):
-            league = orm_models.League.objects.create(name=f"ポスト{league_index}リーグ")
+            league = make_league(f"ポスト{league_index}リーグ")
             league_ids.append(league.id)
-            stadium = orm_models.Stadium.objects.create(name=f"ポスト{league_index}球場", city="東京", capacity=30000)
+            stadium = make_stadium(f"ポスト{league_index}球場", city="東京", capacity=30000)
             for team_index in range(3):
                 team = orm_models.Team.objects.create(
                     league=league, name=f"ポスト{league_index}-{team_index}球団", home_stadium=stadium
@@ -283,13 +289,13 @@ class PostseasonWorldCase(TestCase):
         cls.npb_world = cls._create(league_ids, "NPB の世界", PostseasonFormat.NPB)
         cls.none_world = cls._create(league_ids, "なしの世界", PostseasonFormat.NONE)
         for world_id in (cls.npb_world, cls.none_world):
-            build_pennant_season_service(world_id).advance(AdvanceTarget.WEEK)
-            fixtures = DjangoFixtureRepository(WorldScope.pennant(world_id))
+            build_pennant_season_service(world_scope(world_id)).advance(AdvanceTarget.WEEK)
+            fixtures = DjangoFixtureRepository(world_scope(world_id))
             fixtures.remove(fixtures.find_all())
 
     @classmethod
     def _create(cls, league_ids, name, postseason_format) -> int:
-        created = build_pennant_world_service().create_world(
+        created = build_pennant_world_service(real_scope()).create_world(
             name=name,
             owner_id=None,
             source_league_ids=league_ids,
@@ -304,7 +310,7 @@ class PostseasonWorldCase(TestCase):
 
     @staticmethod
     def advance(world_id, target=AdvanceTarget.DAY, **kwargs) -> PostseasonAdvanceReport:
-        return build_pennant_postseason_service(world_id).advance(target, **kwargs)
+        return build_pennant_postseason_service(world_scope(world_id)).advance(target, **kwargs)
 
     def advance_to_the_end(self, world_id, target=AdvanceTarget.DAY) -> list[PostseasonAdvanceReport]:
         reports = []
@@ -348,8 +354,8 @@ class PostseasonWorldCase(TestCase):
 
     @staticmethod
     def bracket(world_id):
-        service = build_pennant_postseason_service(world_id)
-        world = DjangoWorldRepository().find_by_id(world_id)
+        service = build_pennant_postseason_service(world_scope(world_id))
+        world = world_ledger().find_by_id(world_id)
         return service._brackets.bracket(world, YEAR)
 
     @staticmethod

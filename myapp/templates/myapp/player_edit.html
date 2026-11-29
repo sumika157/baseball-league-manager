@@ -1,13 +1,14 @@
 {% extends "myapp/base.html" %}
+{% load scoped %}
 
 {% block title %}{{ player.name }} - Baseball Manager{% endblock %}
 
 {% block content %}
 <nav aria-label="breadcrumb">
   <ol class="breadcrumb">
-    <li class="breadcrumb-item"><a href="{% url 'dashboard' %}">ダッシュボード</a></li>
-    <li class="breadcrumb-item"><a href="{% url 'team_list' %}">チーム一覧</a></li>
-    <li class="breadcrumb-item"><a href="{% url 'player_list' player.team_id %}">選手一覧</a></li>
+    <li class="breadcrumb-item"><a href="{% workspace_url 'dashboard' %}">{{ workspace.name }}</a></li>
+    <li class="breadcrumb-item"><a href="{% workspace_url 'team_list' %}">チーム一覧</a></li>
+    <li class="breadcrumb-item"><a href="{% workspace_url 'player_list' player.team_id %}">選手一覧</a></li>
     <li class="breadcrumb-item active">{{ player.name }}</li>
   </ol>
 </nav>
@@ -63,6 +64,10 @@
 
 <form method="POST">
   {% csrf_token %}
+  {% comment %}
+    入力の保存のフォーム。送信ボタンは「更新する」1つだけにする（入力欄で Enter を押したときの送信は、HTML の仕様で
+    フォームの中の文書順で最初の送信ボタンが押されたことになる。操作のボタンは下の「操作」の節の別のフォームに置く）。
+  {% endcomment %}
 
   <div class="card mb-3">
     <div class="card-header">基本情報</div>
@@ -88,6 +93,93 @@
               <option value="{{ label }}" {% if label == player.position %}selected{% endif %}>{{ label }}</option>
             {% endfor %}
           </select>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  {% comment %}
+    プロフィール。基本情報と同じフォーム・同じ「更新する」で保存する（決定4）。
+    隠し欄は節の目印で、これがある送信でだけプロフィールを更新する（欄を持たない送信でプロフィールを空にしない）。
+    選択肢（投打・前所属）はフォームがドメインの Handedness・ForeignBackground から作る。
+  {% endcomment %}
+  <input type="hidden" name="{{ profile_section_marker }}" value="1" />
+  <div class="card mb-3">
+    <div class="card-header">プロフィール</div>
+    <div class="card-body">
+      <p class="page-subtitle mb-3" style="font-size: 0.8125rem;">分かっているものだけ入力してください。すべて任意です。</p>
+      <div class="row g-3">
+        <div class="col-md-6">
+          <label class="form-label" for="{{ profile_form.name_kana.id_for_label }}">{{ profile_form.name_kana.label }}</label>
+          {{ profile_form.name_kana }}
+        </div>
+        <div class="col-md-6">
+          <label class="form-label" for="{{ profile_form.back_name.id_for_label }}">{{ profile_form.back_name.label }}</label>
+          {{ profile_form.back_name }}
+        </div>
+        <div class="col-md-4">
+          <label class="form-label" for="{{ profile_form.birth_date.id_for_label }}">{{ profile_form.birth_date.label }}</label>
+          {{ profile_form.birth_date }}
+        </div>
+        <div class="col-md-2">
+          <label class="form-label" for="{{ profile_form.throws.id_for_label }}">{{ profile_form.throws.label }}</label>
+          {{ profile_form.throws }}
+        </div>
+        <div class="col-md-2">
+          <label class="form-label" for="{{ profile_form.bats.id_for_label }}">{{ profile_form.bats.label }}</label>
+          {{ profile_form.bats }}
+        </div>
+        <div class="col-md-2">
+          <label class="form-label" for="{{ profile_form.height_cm.id_for_label }}">{{ profile_form.height_cm.label }}</label>
+          {{ profile_form.height_cm }}
+        </div>
+        <div class="col-md-2">
+          <label class="form-label" for="{{ profile_form.weight_kg.id_for_label }}">{{ profile_form.weight_kg.label }}</label>
+          {{ profile_form.weight_kg }}
+        </div>
+        <div class="col-md-6">
+          <label class="form-label" for="{{ profile_form.birthplace.id_for_label }}">{{ profile_form.birthplace.label }}</label>
+          {{ profile_form.birthplace }}
+        </div>
+        <div class="col-md-6">
+          <label class="form-label" for="{{ profile_form.nationality.id_for_label }}">{{ profile_form.nationality.label }}</label>
+          {{ profile_form.nationality }}
+        </div>
+        <div class="col-md-6">
+          <label class="form-label" for="{{ profile_form.foreign_background.id_for_label }}">{{ profile_form.foreign_background.label }}</label>
+          {{ profile_form.foreign_background }}
+        </div>
+        <div class="col-12">
+          <div class="form-check">
+            {{ profile_form.is_foreign_player }}
+            <label class="form-check-label" for="{{ profile_form.is_foreign_player.id_for_label }}">{{ profile_form.is_foreign_player.label }}</label>
+          </div>
+        </div>
+        <div class="col-md-3">
+          <label class="form-label" for="{{ profile_form.draft_year.id_for_label }}">{{ profile_form.draft_year.label }}</label>
+          {{ profile_form.draft_year }}
+        </div>
+        <div class="col-md-3">
+          <label class="form-label" for="{{ profile_form.draft_round.id_for_label }}">{{ profile_form.draft_round.label }}</label>
+          {{ profile_form.draft_round }}
+        </div>
+        <div class="col-md-6 d-flex align-items-end">
+          <div class="form-check mb-2">
+            {{ profile_form.is_development_draft }}
+            <label class="form-check-label" for="{{ profile_form.is_development_draft.id_for_label }}">{{ profile_form.is_development_draft.label }}</label>
+          </div>
+        </div>
+        <div class="col-md-4">
+          <label class="form-label" for="{{ profile_form.high_school.id_for_label }}">{{ profile_form.high_school.label }}</label>
+          {{ profile_form.high_school }}
+        </div>
+        <div class="col-md-4">
+          <label class="form-label" for="{{ profile_form.university.id_for_label }}">{{ profile_form.university.label }}</label>
+          {{ profile_form.university }}
+        </div>
+        <div class="col-md-4">
+          <label class="form-label" for="{{ profile_form.corporate_team.id_for_label }}">{{ profile_form.corporate_team.label }}</label>
+          {{ profile_form.corporate_team }}
         </div>
       </div>
     </div>
@@ -131,53 +223,63 @@
     </div>
   </div>
 
-  {% comment %}
-    育成選手だけに出す。この画面自体がこのチームの担当者にしか開けないので、
-    押しても弾かれるだけの導線にはならない。
-  {% endcomment %}
-  {% if player.is_developmental %}
-  <div class="card mb-3">
-    <div class="card-header">契約区分: 育成</div>
-    <div class="card-body">
-      <p class="page-subtitle mb-3" style="font-size: 0.8125rem;">
+  <div class="d-flex justify-content-between align-items-center">
+    <a href="{% workspace_url 'player_list' player.team_id %}" class="btn btn-secondary">戻る</a>
+    <button type="submit" class="btn btn-primary">更新する</button>
+  </div>
+</form>
+
+{% comment %}
+  操作（支配下登録・主将の指名／解任・退団）。入力の保存とは別の操作なので、それぞれ別の小さなフォームにして
+  上の入力のフォームの外に置く（W3 T7。#79）。同じフォームにあると、欄を書き換えてからボタンを押したときに入力が黙って捨てられ、
+  入力欄で Enter を押すと文書順で最初のボタン（昇格や主将の変更）が押されたことになる。
+  どのフォームも入力欄の値を送らない（送るのは押したボタンと、支配下登録の新しい背番号だけ）。
+  test_player_profile_edit.py の ActionFormsTest が、入力のフォームに操作のボタンが無いこと・ボタンごとに別のフォームであることを検査する。
+  この画面自体がこのチームを編集できる人にしか開けないので、押しても弾かれるだけの導線にはならない。
+{% endcomment %}
+<div class="card mb-3 mt-4">
+  <div class="card-header">操作</div>
+  <div class="card-body">
+    <p class="page-subtitle mb-3" style="font-size: 0.8125rem;">
+      上の入力とは別の操作です。上で書き換えた内容は送られないので、先に「更新する」で保存してください。
+    </p>
+    {% if player.is_developmental %}
+    <form method="POST" class="mb-3">
+      {% csrf_token %}
+      <div class="fw-semibold mb-1">契約区分: 育成</div>
+      <p class="page-subtitle mb-2" style="font-size: 0.8125rem;">
         支配下登録にすると、背番号は支配下の番号（00・0〜99）に変わります。
       </p>
       <div class="row g-2 align-items-end">
         <div class="col-md-3">
-          <label class="form-label">新しい背番号</label>
-          <input type="text" name="promote_number" class="form-control" inputmode="numeric" pattern="0|00|[1-9][0-9]{0,1}" maxlength="2" title="支配下の背番号（00・0〜99）" />
+          <label class="form-label" for="promote-number">新しい背番号</label>
+          <input type="text" id="promote-number" name="promote_number" class="form-control" inputmode="numeric" pattern="0|00|[1-9][0-9]{0,1}" maxlength="2" title="支配下の背番号（00・0〜99）" required />
         </div>
         <div class="col-md-3">
-          <button type="submit" name="promote" value="1" class="btn btn-outline-secondary"
-                  formnovalidate>
-            支配下登録する
-          </button>
+          <button type="submit" name="promote" value="1" class="btn btn-outline-secondary">支配下登録する</button>
         </div>
       </div>
+    </form>
+    {% endif %}
+    <div class="d-flex flex-wrap gap-2">
+      <form method="POST">
+        {% csrf_token %}
+        {% if player.is_captain %}
+          <button type="submit" name="remove_captain" value="1" class="btn btn-outline-secondary">主将を解任する</button>
+        {% else %}
+          <button type="submit" name="appoint_captain" value="1" class="btn btn-outline-secondary">主将にする</button>
+        {% endif %}
+      </form>
+      <form method="POST">
+        {% csrf_token %}
+        <button type="submit" name="retire" value="1" class="btn btn-outline-danger"
+                onclick="return confirm('{{ player.name|escapejs }} 選手を退団にします。成績は残り、背番号は再利用できるようになります。よろしいですか?')">
+          退団にする
+        </button>
+      </form>
     </div>
   </div>
-  {% endif %}
-
-  <div class="d-flex justify-content-between align-items-center">
-    <a href="{% url 'player_list' player.team_id %}" class="btn btn-secondary">戻る</a>
-    <div class="d-flex gap-2">
-      {% if player.is_captain %}
-        <button type="submit" name="remove_captain" value="1" class="btn btn-outline-secondary">
-          主将を解任する
-        </button>
-      {% else %}
-        <button type="submit" name="appoint_captain" value="1" class="btn btn-outline-secondary">
-          主将にする
-        </button>
-      {% endif %}
-      <button type="submit" name="retire" value="1" class="btn btn-outline-danger"
-              onclick="return confirm('{{ player.name|escapejs }} 選手を退団にします。成績は残り、背番号は再利用できるようになります。よろしいですか?')">
-        退団にする
-      </button>
-      <button type="submit" class="btn btn-primary">更新する</button>
-    </div>
-  </div>
-</form>
+</div>
 
 <form method="POST" class="mt-4">
   {% csrf_token %}

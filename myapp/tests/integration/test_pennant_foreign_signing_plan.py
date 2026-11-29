@@ -13,20 +13,18 @@
 
 from unittest import mock
 
-from django.urls import reverse
-
 from myapp.domain.exceptions import AlreadyClosed, InvalidWorld, TeamNotFound
 from myapp.domain.pennant import payroll_cap as payroll_cap_module
 from myapp.domain.pennant.draft import USUAL_DRAFTEES
 from myapp.domain.pennant.foreign_market import ForeignSigningPlan, offseason_key
 from myapp.domain.pennant.salary import rookie_reserve
-from myapp.domain.pennant.world import WorldScope
 from myapp.domain.value_objects import AcquisitionRoute, ContractStatus
 from myapp.infrastructure import orm_models
 from myapp.infrastructure.repositories import DjangoForeignSigningPlanRepository
 from myapp.presentation.club_input import REOPEN
 from myapp.presentation.views import build_pennant_offseason_service, build_pennant_world_service
 
+from ..helpers import default_workspace, real_scope, world_scope, ws_url
 from .test_pennant_advance import YEAR
 from .test_pennant_midseason import add_development, managed_team_id
 from .test_pennant_offseason_screens import DECIDE_RELEASES, DECIDE_RETIREMENTS, IS_FINAL_SEASON, ScreenCase
@@ -62,11 +60,11 @@ class ForeignPlanCase(ScreenCase):
         ).count()
 
     def club_url(self, tab: str | None = "foreign", world_id=None) -> str:
-        url = reverse("pennant_club", args=[self.world_a if world_id is None else world_id])
+        url = ws_url("pennant_club", self.world_a if world_id is None else world_id)
         return url if tab is None else f"{url}?tab={tab}"
 
     def repository(self, world_id=None) -> DjangoForeignSigningPlanRepository:
-        return DjangoForeignSigningPlanRepository(WorldScope.pennant(self.world_a if world_id is None else world_id))
+        return DjangoForeignSigningPlanRepository(world_scope(self.world_a if world_id is None else world_id))
 
     def plan(self) -> ForeignSigningPlan | None:
         return self.repository().find_by_team(self.team_id())
@@ -84,11 +82,11 @@ class ForeignPlanCase(ScreenCase):
         return self.client.post(self.club_url(tab=None), data)
 
     def view(self):
-        return build_pennant_offseason_service(self.world_a).foreign_view()
+        return build_pennant_offseason_service(world_scope(self.world_a)).foreign_view()
 
     def close(self):
         with mock.patch(DECIDE_RETIREMENTS, return_value=()), mock.patch(DECIDE_RELEASES, return_value=()):
-            return build_pennant_offseason_service(self.world_a).close_season(expected_year=YEAR)
+            return build_pennant_offseason_service(world_scope(self.world_a)).close_season(expected_year=YEAR)
 
     def new_foreigners(self) -> set[str]:
         return set(
@@ -118,6 +116,19 @@ class ForeignTabTest(ForeignPlanCase):
         content = self.client.get(self.club_url()).content.decode()
         self.assertIn("手動で選ぶ", content)
         self.assertIn(f'name="expected_year" value="{YEAR}"', content)
+
+    def test_a_creator_who_lost_the_edit_right_only_reads(self):
+        """外国人の指名も世界の書き込み: 作成者で今もワークスペースの全体の編集権を持つ人だけ（W4 の決定1）。"""
+        orm_models.WorkspaceEditor.objects.filter(workspace=default_workspace(), user=self.owner).delete()
+        self.client.force_login(self.owner)
+
+        content = self.client.get(self.club_url()).content.decode()
+        self.assertEqual(content.count('data-testid="foreign-candidate-row"'), 8, "表は読める")
+        self.assertNotIn("手動で選ぶ", content)
+        for action, sign in (("manual", ()), ("save", (0,)), ("auto", ())):
+            with self.subTest(action=action):
+                self.assertEqual(self.post(action, sign=sign).status_code, 403)
+        self.assertFalse(orm_models.PennantForeignSigningPlan.objects.exists(), "何も書かない")
 
     def test_the_view_shows_the_estimates_and_the_backgrounds_but_not_the_true_ratings(self):
         view = self.view()
@@ -214,7 +225,8 @@ class ForeignPostTest(ForeignPlanCase):
 
     def test_every_candidate_can_be_chosen_without_a_held_limit(self):
         """保有の6人の上限はやめた（#394）。全員を指名して保存できる（年俸の上限は締めるときに確かめる）。"""
-        build_pennant_offseason_service(self.world_a).set_foreign_signings(list(range(8)), expected_year=YEAR)
+        service = build_pennant_offseason_service(world_scope(self.world_a))
+        service.set_foreign_signings(list(range(8)), expected_year=YEAR)
         self.assertEqual(self.plan().indices, frozenset(range(8)))
 
     def test_the_tab_shows_the_cap_and_the_estimated_room(self):
@@ -289,7 +301,9 @@ class CloseWithManualForeignTest(ForeignPlanCase):
 
     def test_the_close_card_shows_auto_or_manual_with_the_count(self):
         """締めるカードに「外国人: お任せ／手動（N人）」の1行。締める操作はボタン1つのまま。"""
-        self.assertIsNone(build_pennant_offseason_service(self.world_a).close_option().foreign_signing_count)
+        self.assertIsNone(
+            build_pennant_offseason_service(world_scope(self.world_a)).close_option().foreign_signing_count
+        )
         self.client.force_login(self.owner)
         content = self.client.get(self.home_url()).content.decode()
         self.assertIn("外国人: お任せ", content)
@@ -302,7 +316,7 @@ class CloseWithManualForeignTest(ForeignPlanCase):
 
     def test_a_plan_saved_during_the_calculation_stops_the_close(self):
         """外で計算している間に GM が外国人の指名を変えたら、古い計算を書かずに断る（状態の目印に指名が入る）。"""
-        service = build_pennant_offseason_service(self.world_a)
+        service = build_pennant_offseason_service(world_scope(self.world_a))
         original = service._prepare
 
         def prepare_then_save(world, year):
@@ -342,7 +356,7 @@ class ForeignPlanRepositoryTest(ForeignPlanCase):
     def test_the_real_data_and_other_worlds_cannot_be_written(self):
         plan = ForeignSigningPlan(self.team_id(), YEAR, frozenset())
         with self.assertRaises(InvalidWorld):
-            DjangoForeignSigningPlanRepository(WorldScope.real()).save(plan)
+            DjangoForeignSigningPlanRepository(real_scope()).save(plan)
         with self.assertRaises(TeamNotFound):
             self.repository(self.world_b).save(plan)
         with self.assertRaises(TeamNotFound):
@@ -351,7 +365,7 @@ class ForeignPlanRepositoryTest(ForeignPlanCase):
     def test_deleting_the_world_deletes_the_plan(self):
         self.save_plan([0, 1])
 
-        build_pennant_world_service().delete_world(self.world_a)
+        build_pennant_world_service(real_scope()).delete_world(self.world_a)
 
         self.assertFalse(orm_models.PennantForeignSigningPlan.objects.exists())
         self.assertFalse(orm_models.PennantForeignSigningPlanEntry.objects.exists())

@@ -9,12 +9,11 @@ from __future__ import annotations
 
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import fields
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from itertools import groupby
 from operator import itemgetter
 from typing import Any
 
-from django.contrib.auth.models import AnonymousUser, User
 from django.db.models import BooleanField, Case, Count, Exists, Max, Min, OuterRef, Q, QuerySet, Sum, Value, When
 
 from ..application.dto import (
@@ -38,8 +37,12 @@ from ..application.dto import (
     GameRow,
     HomeAttendance,
     HomeStadium,
+    InvitationPreview,
+    InvitationRow,
     LastStart,
     LeagueOption,
+    LeagueSetupRow,
+    MemberRow,
     MoveStintRow,
     OffseasonFacts,
     OffseasonPlayerFact,
@@ -60,14 +63,28 @@ from ..application.dto import (
     SimulationContext,
     SimulationPlayer,
     SimulationTeam,
+    StadiumSetupRow,
     StaffTenureRow,
     TeamAnalysisFacts,
+    TeamSetupRow,
     TeamSpan,
     TeamSummary,
+    WorkspaceContents,
+    WorkspaceContext,
+    WorkspaceRow,
+    WorkspaceWorldRow,
     WorldSummary,
 )
 from ..domain.entities import Game, jersey_number_in, winning_team_id
-from ..domain.exceptions import TeamNotFound, WorldNotFound
+from ..domain.exceptions import (
+    InvalidInvitation,
+    InvalidWorld,
+    LeagueNotFound,
+    StadiumNotFound,
+    TeamNotFound,
+    WorkspaceNotFound,
+    WorldNotFound,
+)
 from ..domain.pennant.draft_lottery import DraftLotteryRecord
 from ..domain.pennant.postseason import PostseasonFormat, PostseasonResult
 from ..domain.pennant.reinforcement import RegistrationKind
@@ -95,6 +112,16 @@ from ..domain.value_objects import (
     Profile,
     Season,
 )
+from ..domain.workspace import (
+    INVITATION_UNAVAILABLE,
+    Invitation,
+    InvitedRole,
+    Visibility,
+    WorkspaceAccess,
+    WorkspaceRole,
+    invitation_digest,
+    members_from_rows,
+)
 from . import orm_models
 from .repositories import (
     FOREIGN_RULE_FIELDS,
@@ -105,29 +132,39 @@ from .repositories import (
     game_batting_of,
     game_counts,
     game_pitching_of,
+    league_usage,
     pitching_totals,
     profile_of,
+    stadium_profile_of,
+    stadium_usage,
+    team_usage,
 )
 from .scoping import (
     StageFilter,
     awards_in,
     championships_in,
+    declarations_in,
     draft_lotteries_in,
+    drafts_in_worlds,
     fixtures_in_worlds,
     game_rows_condition,
     games_in,
     games_in_worlds,
+    home_stadium_in,
     leagues_in,
     leagues_in_worlds,
     midseason_registrations_in,
     period_covering,
     players_in,
     ratings_in,
+    real_teams_of_outer_workspace,
     salary_contracts_in,
+    stadiums_in,
     staff_tenures_in,
     stage_condition,
     stints_in,
     teams_in,
+    worlds_in,
 )
 
 
@@ -309,12 +346,13 @@ class DjangoSimulationContextQuery:
                 stadium_capacity=capacity,
             )
             for team_id, name, active, pitchers, batters, capacity in teams_in(self._scope)
+            .annotate(stadium=home_stadium_in(self._scope))
             .order_by("id")
             .values_list(
                 "id",
                 "name",
                 *(f"league__{field}" for field in FOREIGN_RULE_FIELDS),
-                "home_stadium__capacity",
+                "stadium__capacity",
             )
         )
 
@@ -550,40 +588,278 @@ class DjangoPlayerSearchQuery:
         return results
 
 
-class DjangoTeamPermissionQuery:
-    """チーム担当者の権限判定。
+class DjangoWorkspaceAccessQuery:
+    """WorkspaceAccessQuery の Django ORM 実装。key と利用者から、ワークスペースと権限の事実を読む台帳。
 
-    ログインすれば誰でも全チームを編集できた状態をやめ、管理ユーザー
-    （is_staff）以外は自分が担当するチームが関わる範囲だけ編集できるようにする。
-    「担当者かどうか」は Team.managers という事実だけを見て決まるので、
-    ドメインの業務ルールではなく、この参照専用クエリに置く。
+    範囲を取らない（key から引くワークスペースそのものの台帳で、その中のデータは読まない）。クエリ数:
 
-    **範囲（`WorldScope`）の外のチームは、管理ユーザーでも編集できない。** ペナントの球団は
-    実データの側から書けず、ペナントの書き込みは世界のオーナーで判定する（その判定は
-    ペナントの画面を作る段階で足す。それまでペナントの範囲は常に False）。
+    - 1本目: ワークスペースの行（id・key・名前・持ち主・公開範囲）。ログインしていれば、編集者の行の有無を
+      同じ問い合わせの `Exists` の注釈で読む。未ログイン・持ち主・編集者はここで終わる（**1クエリ**）。
+    - 2本目: それ以外のログインした人だけ、担当チームの id を、そのワークスペースの実データのチーム
+      （`teams_in(WorldScope.real(ws))`）から読む（**2クエリ**）。ほかのワークスペースのチームやペナントの
+      球団の担当は混ざらない。
+
+    判定（役割の優先・公開範囲）は domain の `WorkspaceAccess.of` に任せる。`is_staff` は読まない。
     """
 
-    def __init__(self, scope: WorldScope) -> None:
-        self._scope = scope
+    def resolve(self, key: str, user_id: int | None) -> WorkspaceContext:
+        rows = orm_models.Workspace.objects.filter(key=key)
+        columns = ["id", "key", "name", "owner_id", "visibility"]
+        if user_id is not None:
+            rows = rows.annotate(
+                is_editor=Exists(orm_models.WorkspaceEditor.objects.filter(workspace=OuterRef("pk"), user_id=user_id))
+            )
+            columns.append("is_editor")
+        row = rows.values(*columns).first()
+        if row is None:
+            raise WorkspaceNotFound(f"ワークスペースが見つかりません（key={key}）。")
 
-    def can_manage(self, user: User | AnonymousUser, team_id: int) -> bool:
-        """指定チームを編集できるか。"""
-        return self.can_manage_any(user, (team_id,))
+        workspace_id = int(row["id"])
+        is_editor = bool(row.get("is_editor", False))
+        managed_team_ids: list[int] = []
+        if user_id is not None and user_id != row["owner_id"] and not is_editor:
+            managed_team_ids = list(
+                teams_in(WorldScope.real(workspace_id)).filter(managers__id=user_id).values_list("id", flat=True)
+            )
+        access = WorkspaceAccess.of(
+            owner_id=int(row["owner_id"]),
+            visibility=Visibility(row["visibility"]),
+            user_id=user_id,
+            is_editor=is_editor,
+            managed_team_ids=managed_team_ids,
+        )
+        return WorkspaceContext(workspace_id=workspace_id, key=row["key"], name=row["name"], access=access)
 
-    def can_manage_any(self, user: User | AnonymousUser, team_ids: Iterable[int]) -> bool:
-        """渡したチームのうち、少なくとも1つを編集できるか。
 
-        試合は2チームにまたがるため、どちらか一方の担当者であれば編集できる。
-        """
-        if not user.is_authenticated:
+class DjangoWorkspaceListQuery:
+    """WorkspaceListQuery の Django ORM 実装。自分が入っているワークスペースを**1クエリ**で読む台帳。
+
+    編集者かどうか・担当のチームがあるかを `Exists` の注釈（相関副問い合わせ）で読み、役割は domain の
+    `WorkspaceRole.of` で決める。担当として数えるのは、そのワークスペースの実データのチームの担当だけ
+    （ペナントの球団の担当では入らない）。メンバーでないワークスペースは公開でも出さない。
+    """
+
+    def list_for(self, user_id: int) -> list[WorkspaceRow]:
+        rows = (
+            orm_models.Workspace.objects.annotate(
+                is_editor=Exists(orm_models.WorkspaceEditor.objects.filter(workspace=OuterRef("pk"), user_id=user_id)),
+                manages_a_team=Exists(real_teams_of_outer_workspace().filter(managers__id=user_id)),
+            )
+            .filter(Q(owner_id=user_id) | Q(is_editor=True) | Q(manages_a_team=True))
+            .order_by("name", "id")
+            .values("key", "name", "owner_id", "visibility", "is_editor", "manages_a_team")
+        )
+        result = []
+        for row in rows:
+            visibility = Visibility(row["visibility"])
+            role = WorkspaceRole.of(
+                owner_id=int(row["owner_id"]),
+                visibility=visibility,
+                user_id=user_id,
+                is_editor=bool(row["is_editor"]),
+                manages_a_team=bool(row["manages_a_team"]),
+            )
+            result.append(WorkspaceRow(key=row["key"], name=row["name"], visibility=visibility, role=role))
+        return result
+
+
+class DjangoWorkspaceManagementQuery:
+    """WorkspaceManagementQuery の Django ORM 実装。ワークスペースの id（必須）のメンバーと招待、削除の確認の件数だけを
+    読む（W4。#80）。
+
+    クエリの本数は人数・招待・件数によらない（メンバーは3本、招待は2本、件数は5本。多段の prefetch は使わない）。
+    担当として読むのは、このワークスペースの実データのチーム（`teams_in(WorldScope.real(ws))`）の担当だけ。
+    """
+
+    def __init__(self, workspace_id: int) -> None:
+        self._workspace_id = workspace_id
+
+    def members(self) -> list[MemberRow]:
+        workspace = (
+            orm_models.Workspace.objects.filter(id=self._workspace_id).values("owner_id", "owner__username").first()
+        )
+        if workspace is None:
+            raise WorkspaceNotFound(f"ワークスペースが見つかりません（id={self._workspace_id}）。")
+        owner_id = int(workspace["owner_id"])
+        editor_rows = list(
+            orm_models.WorkspaceEditor.objects.filter(workspace_id=self._workspace_id).values_list(
+                "user_id", "user__username"
+            )
+        )
+        # 担当の中間表の行（チームの表示順）。担当チームの並びはこの順になる
+        manager_rows = list(
+            orm_models.Team.managers.through.objects.filter(team__in=teams_in(WorldScope.real(self._workspace_id)))
+            .order_by("team__display_order", "team__name", "team_id", "user_id")
+            .values_list("team_id", "team__name", "user_id", "user__username")
+        )
+        names: dict[int, str] = {owner_id: workspace["owner__username"]}
+        names.update(editor_rows)
+        names.update((user_id, username) for _, _, user_id, username in manager_rows)
+        team_names = {team_id: team_name for team_id, team_name, _, _ in manager_rows}
+        team_order = {team_id: index for index, team_id in enumerate(dict.fromkeys(row[0] for row in manager_rows))}
+        editors, assignments = members_from_rows(
+            owner_id,
+            (user_id for user_id, _ in editor_rows),
+            ((team_id, user_id) for team_id, _, user_id, _ in manager_rows),
+        )
+
+        def by_name(row: MemberRow) -> tuple[str, int]:
+            return (row.username, row.user_id)
+
+        managers = []
+        for user_id, teams in assignments.items():
+            ordered = sorted(teams, key=team_order.__getitem__)
+            managers.append(
+                MemberRow(
+                    user_id=user_id,
+                    username=names[user_id],
+                    role=WorkspaceRole.TEAM_MANAGER,
+                    team_ids=tuple(ordered),
+                    team_names=tuple(team_names[team_id] for team_id in ordered),
+                )
+            )
+        return [
+            MemberRow(user_id=owner_id, username=names[owner_id], role=WorkspaceRole.OWNER),
+            *sorted(
+                (
+                    MemberRow(user_id=user_id, username=names[user_id], role=WorkspaceRole.EDITOR)
+                    for user_id in editors
+                ),
+                key=by_name,
+            ),
+            *sorted(managers, key=by_name),
+        ]
+
+    def invitations(self, now: datetime) -> list[InvitationRow]:
+        invitations = orm_models.WorkspaceInvitation.objects.filter(
+            workspace_id=self._workspace_id, expires_at__gt=now
+        )
+        rows = list(invitations.order_by("-created_at", "-id").values("id", "role", "expires_at", "created_at"))
+        team_rows = (
+            orm_models.WorkspaceInvitation.teams.through.objects.filter(
+                workspaceinvitation__in=invitations, team__in=teams_in(WorldScope.real(self._workspace_id))
+            )
+            .order_by("team__display_order", "team__name", "team_id")
+            .values_list("workspaceinvitation_id", "team__name")
+        )
+        teams_of: dict[int, list[str]] = {}
+        for invitation_id, team_name in team_rows:
+            teams_of.setdefault(invitation_id, []).append(team_name)
+        return [
+            InvitationRow(
+                invitation_id=int(row["id"]),
+                role=InvitedRole(row["role"]),
+                team_names=tuple(teams_of.get(row["id"], ())),
+                expires_at=row["expires_at"],
+                created_at=row["created_at"],
+            )
+            for row in rows
+        ]
+
+    def contents(self) -> WorkspaceContents:
+        """5本（リーグ・チーム・選手・試合の数と世界の台帳）。件数によらない。"""
+        scope = WorldScope.real(self._workspace_id)
+        worlds = worlds_in(self._workspace_id).values_list("id", "name", "owner__username")
+        return WorkspaceContents(
+            league_count=leagues_in(scope).count(),
+            team_count=teams_in(scope).count(),
+            player_count=players_in(scope).count(),
+            game_count=games_in(scope, stages=StageFilter.ALL_STAGES).count(),
+            worlds=tuple(
+                WorkspaceWorldRow(world_id=world_id, name=name, owner_name=owner_name)
+                for world_id, name, owner_name in worlds
+            ),
+        )
+
+
+class DjangoInvitationPreviewQuery:
+    """InvitationPreviewQuery の Django ORM 実装。トークンから招待とそのワークスペースを引く台帳（W4。#80）。
+
+    範囲を取らない（ワークスペースが決まる前に、トークンだけから引く）。読むのは招待・そのワークスペースの名前と key・
+    担当チームの名前・開いた人がメンバーかどうかだけで、中のデータ（リーグ・試合など）は読まない。
+    使えるかの判定（期限・担当チームの有無）は domain の `Invitation` に任せる（受諾と同じ規則）。
+    """
+
+    def preview(self, token: str, user_id: int | None, now: datetime) -> InvitationPreview:
+        row = (
+            orm_models.WorkspaceInvitation.objects.filter(token_digest=invitation_digest(token))
+            .values(
+                "id",
+                "workspace_id",
+                "token_digest",
+                "role",
+                "expires_at",
+                "workspace__key",
+                "workspace__name",
+                "workspace__owner_id",
+                "workspace__visibility",
+            )
+            .first()
+        )
+        if row is None:
+            raise InvalidInvitation(INVITATION_UNAVAILABLE)
+        workspace_id = int(row["workspace_id"])
+        real_teams = teams_in(WorldScope.real(workspace_id))
+        teams = list(
+            orm_models.WorkspaceInvitation.teams.through.objects.filter(
+                workspaceinvitation_id=row["id"], team__in=real_teams
+            )
+            .order_by("team__display_order", "team__name", "team_id")
+            .values_list("team_id", "team__name")
+        )
+        try:
+            invitation = Invitation(
+                id=int(row["id"]),
+                workspace_id=workspace_id,
+                token_digest=row["token_digest"],
+                role=InvitedRole(row["role"]),
+                team_ids=frozenset(team_id for team_id, _ in teams),
+                expires_at=row["expires_at"],
+            )
+        except (InvalidInvitation, ValueError):
+            # 担当チームがすべて消された「担当チームを編集」の招待は、もう使えない（無い招待と同じ扱い）
+            raise InvalidInvitation(INVITATION_UNAVAILABLE) from None
+        if invitation.is_expired(now):
+            raise InvalidInvitation(INVITATION_UNAVAILABLE)
+        return InvitationPreview(
+            workspace_key=row["workspace__key"],
+            workspace_name=row["workspace__name"],
+            role=invitation.role,
+            team_names=tuple(name for _, name in teams),
+            expires_at=invitation.expires_at,
+            is_member=self._is_member(
+                workspace_id=workspace_id,
+                owner_id=int(row["workspace__owner_id"]),
+                visibility=Visibility(row["workspace__visibility"]),
+                real_teams=real_teams,
+                user_id=user_id,
+            ),
+        )
+
+    @staticmethod
+    def _is_member(
+        *,
+        workspace_id: int,
+        owner_id: int,
+        visibility: Visibility,
+        real_teams: QuerySet[orm_models.Team],
+        user_id: int | None,
+    ) -> bool:
+        """開いた人が既にメンバーか（役割の決め方は `WorkspaceRole.of`）。未ログイン・持ち主はクエリを読まない。"""
+        if user_id is None:
             return False
-        if self._scope.is_pennant:
-            return False
-
-        in_scope = teams_in(self._scope).filter(id__in=list(team_ids))
-        if user.is_staff or user.is_superuser:
-            return in_scope.exists()
-        return in_scope.filter(managers=user).exists()
+        is_editor = (
+            user_id != owner_id
+            and orm_models.WorkspaceEditor.objects.filter(workspace_id=workspace_id, user_id=user_id).exists()
+        )
+        manages_a_team = user_id != owner_id and not is_editor and real_teams.filter(managers__id=user_id).exists()
+        return WorkspaceRole.of(
+            owner_id=owner_id,
+            visibility=visibility,
+            user_id=user_id,
+            is_editor=is_editor,
+            manages_a_team=manages_a_team,
+        ).is_member
 
 
 class DjangoGameListQuery:
@@ -881,58 +1157,79 @@ class DjangoTeamListQuery:
     def list_summaries(self) -> list[TeamSummary]:
         rows = (
             teams_in(self._scope)
-            .select_related("league", "home_stadium")
-            # 在籍中＝退団年が空の在籍
-            .annotate(active_player_count=Count("stints", filter=Q(stints__to_year__isnull=True)))
+            # 本拠地は範囲の球場だけを結合する（範囲の外の球場は本拠地なしとして読む）
+            .annotate(
+                stadium=home_stadium_in(self._scope),
+                # 在籍中＝退団年が空の在籍
+                active_player_count=Count("stints", filter=Q(stints__to_year__isnull=True)),
+            )
             # 管理画面で手動設定した表示順を既定にする
             .order_by("display_order", "name")
+            .values("id", "name", "league_id", "league__name", "active_player_count", "stadium__name", "stadium__city")
         )
         return [
             TeamSummary(
-                id=row.id,
-                name=row.name,
-                league_id=row.league_id,
-                league_name=row.league.name,
-                player_count=row.active_player_count,
-                stadium_name=row.home_stadium.name if row.home_stadium else "",
+                id=row["id"],
+                name=row["name"],
+                league_id=row["league_id"],
+                league_name=row["league__name"],
+                player_count=row["active_player_count"],
+                stadium_name=row["stadium__name"] or "",
                 # 所在地は球場から取る。チーム側には持たせない
-                city=row.home_stadium.city if row.home_stadium else "",
+                city=row["stadium__city"] or "",
             )
             for row in rows
         ]
 
 
 class DjangoHomeStadiumQuery:
-    """HomeStadiumQuery の Django ORM 実装。範囲（`WorldScope`）の中の球団だけを引く。"""
+    """HomeStadiumQuery の Django ORM 実装。範囲（`WorldScope`）の中の球団と、範囲の球場だけを引く。"""
 
     def __init__(self, scope: WorldScope) -> None:
         self._scope = scope
 
     def home_stadium_of(self, team_id: int) -> HomeStadium | None:
-        row = teams_in(self._scope).select_related("home_stadium").filter(id=team_id).first()
-        if row is None or row.home_stadium is None:
+        row = (
+            teams_in(self._scope)
+            .filter(id=team_id)
+            .annotate(stadium=home_stadium_in(self._scope))
+            .values("stadium__name", "stadium__capacity")
+            .first()
+        )
+        if row is None or row["stadium__name"] is None:
             return None
-        return HomeStadium(name=row.home_stadium.name, capacity=row.home_stadium.capacity)
+        return HomeStadium(name=row["stadium__name"], capacity=row["stadium__capacity"])
 
 
 class DjangoWorldSummaryQuery:
-    """WorldSummaryQuery の Django ORM 実装。世界の台帳そのものなので、範囲は持たない。
+    """WorldSummaryQuery の Django ORM 実装。世界の台帳を、ワークスペース（必須）で絞って読む。
 
     世界の数にかかわらず、一定のクエリ数（世界・最後の試合日・次の対戦の日・リーグの4本。一覧は球団ごとの残り試合の2本と
+    ほかのワークスペースの世界の id は `WorldNotFound`、一覧にも出ない。
     ドラフト会議の記録の1本が加わる）で読む。
     """
 
+    def __init__(self, workspace_id: int) -> None:
+        self._workspace_id = workspace_id
+
     def get(self, world_id: int) -> WorldSummary:
-        rows = self._read(orm_models.PennantWorld.objects.filter(id=world_id))
+        rows = self._read(world_id=world_id)
         if not rows:
             raise WorldNotFound(f"世界が見つかりません（id={world_id}）。")
         return rows[0]
 
     def list_all(self) -> list[WorldSummary]:
-        return self._read(orm_models.PennantWorld.objects.all(), with_remaining=True)
+        return self._read(with_remaining=True)
 
-    @staticmethod
-    def _read(worlds: QuerySet[orm_models.PennantWorld], *, with_remaining: bool = False) -> list[WorldSummary]:
+    def _read(self, *, world_id: int | None = None, with_remaining: bool = False) -> list[WorldSummary]:
+        """このワークスペースの世界（`world_id` を渡せばその1つだけ）の見出しを読む。
+
+        世界の行は**ここで必ず** `worlds_in(このワークスペース)` から引く（呼ぶ側に QuerySet を渡させない）。
+        `*_in_worlds` はワークスペースを見ないので、渡す id がこの行から来ることを形で守る。
+        """
+        worlds = worlds_in(self._workspace_id)
+        if world_id is not None:
+            worlds = worlds.filter(id=world_id)
         rows = list(worlds.select_related("managed_team"))
         ids = [row.id for row in rows]
         # order_by() で既定の並びを外す（外さないと、並びの列が GROUP BY に入って世界ごとにまとまらない）
@@ -969,7 +1266,7 @@ class DjangoWorldSummaryQuery:
         # 会議は再生しない（世界ごとに数百ミリ秒かかる）。一覧だけが使う
         draft_year: dict[int, int] = {}
         if with_remaining:
-            draft_year = dict(orm_models.PennantDraft.objects.filter(world_id__in=ids).values_list("world_id", "year"))
+            draft_year = dict(drafts_in_worlds(ids).values_list("world_id", "year"))
         first_league: dict[int, int] = {}
         leagues = leagues_in_worlds(ids).order_by("display_order", "name").values_list("world_id", "id")
         for world_id, league_id in leagues:
@@ -1430,7 +1727,13 @@ class DjangoClubFinanceQuery:
         self._scope = scope
 
     def stadium_capacities(self, team_ids: Collection[int]) -> dict[int, int | None]:
-        return dict(teams_in(self._scope).filter(id__in=set(team_ids)).values_list("id", "home_stadium__capacity"))
+        # 本拠地は範囲の球場だけを結合する（範囲の外の球場を指す球団は本拠地なし＝None。`home_stadium_in`）
+        return dict(
+            teams_in(self._scope)
+            .filter(id__in=set(team_ids))
+            .annotate(stadium=home_stadium_in(self._scope))
+            .values_list("id", "stadium__capacity")
+        )
 
 
 class DjangoRatingsHistoryQuery:
@@ -1654,9 +1957,7 @@ class DjangoTeamAnalysisQuery:
         ]
         declarations = [
             DeclarationFact(player_id=row.player_id, year=row.year, kind=FreeAgencyKind.from_label(row.kind))
-            for row in orm_models.PlayerFreeAgentDeclaration.objects.filter(player_id__in=player_ids).order_by(
-                "year", "id"
-            )
+            for row in declarations_in(self._scope).filter(player_id__in=player_ids).order_by("year", "id")
         ]
         return moves, related, declarations
 
@@ -1748,7 +2049,7 @@ class DjangoTeamAnalysisQuery:
 class DjangoServiceHistoryQuery:
     """ServiceHistoryQuery の Django ORM 実装。選手の年ごとの出場・在籍の契約・FA 宣言を固定本数のクエリで読む。
 
-    試合と在籍は範囲（`WorldScope`）の中だけを読む（FA 宣言は選手で絞るので範囲の外に出ない）。
+    試合・在籍・選手・FA 宣言は範囲（`WorldScope`）の中だけを読む（FA 宣言は `declarations_in` で範囲の選手に絞る）。
     """
 
     def __init__(self, scope: WorldScope) -> None:
@@ -1842,14 +2143,13 @@ class DjangoServiceHistoryQuery:
             records_from_year=self._records_from_year(),
         )
 
-    @staticmethod
-    def _declarations(player_ids: list[int], year: int) -> list[DeclarationFact]:
-        """選手の year 年までの FA 宣言（選手で絞るので範囲の外に出ない）。"""
+    def _declarations(self, player_ids: list[int], year: int) -> list[DeclarationFact]:
+        """範囲の選手の、year 年までの FA 宣言（範囲の外の選手の id を渡されても読まない）。"""
         return [
             DeclarationFact(player_id=row.player_id, year=row.year, kind=FreeAgencyKind.from_label(row.kind))
-            for row in orm_models.PlayerFreeAgentDeclaration.objects.filter(
-                player_id__in=player_ids, year__lte=year
-            ).order_by("player_id", "year")
+            for row in declarations_in(self._scope)
+            .filter(player_id__in=player_ids, year__lte=year)
+            .order_by("player_id", "year")
         ]
 
     def _records_from_year(self) -> int | None:
@@ -1862,6 +2162,121 @@ class DjangoServiceHistoryQuery:
         )
         first: int | None = recorded["first"]
         return first
+
+
+class DjangoSetupQuery:
+    """SetupQuery の Django ORM 実装。**実データの範囲だけ**で組み立てる（ペナントの範囲なら `InvalidWorld`）。
+
+    一覧はどれもクエリ1本（行数によらない）。消してよいかの材料の数は、リポジトリの削除と同じ注釈
+    （`league_usage`・`team_usage`・`stadium_usage`）で、相関した副問い合わせとして数える
+    （多段の prefetch を使わない）。
+    チームの本拠地は範囲の球場だけを結合する（`home_stadium_in`。範囲の外の球場を指す行は本拠地なし）。
+    """
+
+    def __init__(self, scope: WorldScope) -> None:
+        if scope.is_pennant:
+            raise InvalidWorld("登録画面は実データの範囲で読みます。ペナントの世界の範囲は渡せません。")
+        self._scope = scope
+
+    # --- リーグ ---
+
+    def leagues(self) -> list[LeagueSetupRow]:
+        return [self._league_row(row) for row in self._league_rows().order_by("display_order", "name")]
+
+    def league(self, league_id: int) -> LeagueSetupRow:
+        row = self._league_rows().filter(id=league_id).first()
+        if row is None:
+            raise LeagueNotFound(f"リーグが見つかりません（id={league_id}）。")
+        return self._league_row(row)
+
+    def _league_rows(self) -> QuerySet[orm_models.League]:
+        return leagues_in(self._scope).annotate(**league_usage())
+
+    @staticmethod
+    def _league_row(row: orm_models.League) -> LeagueSetupRow:
+        return LeagueSetupRow(
+            league_id=row.id,
+            name=row.name,
+            display_order=row.display_order,
+            foreign_rules=foreign_rules_from(
+                row.foreign_active_limit, row.foreign_active_pitcher_limit, row.foreign_active_batter_limit
+            ),
+            registered_player_limit=row.registered_player_limit,
+            team_count=row.team_count,  # type: ignore[attr-defined]  # 注釈の列は型スタブが知らない
+        )
+
+    # --- チーム ---
+
+    _TEAM_COLUMNS = (
+        "id",
+        "name",
+        "league_id",
+        "league__name",
+        "display_order",
+        "stadium__id",
+        "stadium__name",
+        "stint_count",
+        "captaincy_count",
+        "game_count",
+        "manager_count",
+    )
+
+    def teams(self) -> list[TeamSetupRow]:
+        rows = self._team_rows().order_by("league__display_order", "league__name", "display_order", "name")
+        return [self._team_row(row) for row in rows]
+
+    def team(self, team_id: int) -> TeamSetupRow:
+        row = self._team_rows().filter(id=team_id).first()
+        if row is None:
+            raise TeamNotFound(f"チームが見つかりません（id={team_id}）。")
+        return self._team_row(row)
+
+    def _team_rows(self) -> QuerySet[orm_models.Team, dict[str, Any]]:
+        return (
+            teams_in(self._scope)
+            .annotate(stadium=home_stadium_in(self._scope), **team_usage())
+            .values(*self._TEAM_COLUMNS)
+        )
+
+    @staticmethod
+    def _team_row(row: dict[str, Any]) -> TeamSetupRow:
+        return TeamSetupRow(
+            team_id=row["id"],
+            name=row["name"],
+            league_id=row["league_id"],
+            league_name=row["league__name"],
+            display_order=row["display_order"],
+            home_stadium_id=row["stadium__id"],
+            home_stadium_name=row["stadium__name"],
+            stint_count=row["stint_count"],
+            captaincy_count=row["captaincy_count"],
+            game_count=row["game_count"],
+            manager_count=row["manager_count"],
+        )
+
+    # --- 球場 ---
+
+    def stadiums(self) -> list[StadiumSetupRow]:
+        return [self._stadium_row(row) for row in self._stadium_rows().order_by("name")]
+
+    def stadium(self, stadium_id: int) -> StadiumSetupRow:
+        row = self._stadium_rows().filter(id=stadium_id).first()
+        if row is None:
+            raise StadiumNotFound(f"球場が見つかりません（id={stadium_id}）。")
+        return self._stadium_row(row)
+
+    def _stadium_rows(self) -> QuerySet[orm_models.Stadium]:
+        return stadiums_in(self._scope).annotate(**stadium_usage(self._scope))
+
+    @staticmethod
+    def _stadium_row(row: orm_models.Stadium) -> StadiumSetupRow:
+        return StadiumSetupRow(
+            stadium_id=row.id,
+            name=row.name,
+            profile=stadium_profile_of(row),
+            real_home_team_count=row.real_home_team_count,  # type: ignore[attr-defined]
+            world_home_team_count=row.world_home_team_count,  # type: ignore[attr-defined]
+        )
 
 
 class DjangoPlayerNameQuery:

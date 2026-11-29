@@ -10,14 +10,12 @@ from datetime import date
 from unittest import mock
 
 from django.contrib.messages import get_messages
-from django.urls import reverse
 
 from myapp.domain.pennant.draft import MIN_BY_POSITION
 from myapp.domain.pennant.offseason_player import TrackRecord, player_age
 from myapp.domain.pennant.outlook import PEAK_AGE, outlook_grade, roster_projection
 from myapp.domain.pennant.release import ReleasePlan
 from myapp.domain.pennant.schedule import AdvanceTarget
-from myapp.domain.pennant.world import WorldScope
 from myapp.domain.value_objects import BattingLine, PitchingLine
 from myapp.infrastructure import orm_models
 from myapp.infrastructure.repositories import (
@@ -29,6 +27,7 @@ from myapp.infrastructure.repositories import (
 from myapp.presentation.club_input import REOPEN
 from myapp.presentation.views import build_pennant_season_service
 
+from ..helpers import world_scope, ws_url
 from .test_pennant_advance import YEAR
 from .test_pennant_offseason_screens import IS_FINAL_SEASON, ScreenCase
 
@@ -37,7 +36,7 @@ NO_POSITION_MINIMUM = dict.fromkeys(MIN_BY_POSITION, 0)
 
 class ReleaseTabCase(ScreenCase):
     def club_url(self, tab: str | None = "release", world_id=None) -> str:
-        url = reverse("pennant_club", args=[self.world_a if world_id is None else world_id])
+        url = ws_url("pennant_club", self.world_a if world_id is None else world_id)
         return url if tab is None else f"{url}?tab={tab}"
 
     def team_id(self) -> int:
@@ -60,10 +59,10 @@ class ReleaseTabCase(ScreenCase):
         )
 
     def plan(self) -> ReleasePlan | None:
-        return DjangoReleasePlanRepository(WorldScope.pennant(self.world_a)).find_by_team(self.team_id())
+        return DjangoReleasePlanRepository(world_scope(self.world_a)).find_by_team(self.team_id())
 
     def save_plan(self, player_ids) -> None:
-        DjangoReleasePlanRepository(WorldScope.pennant(self.world_a)).save(
+        DjangoReleasePlanRepository(world_scope(self.world_a)).save(
             ReleasePlan(team_id=self.team_id(), year=YEAR, player_ids=frozenset(player_ids))
         )
 
@@ -94,7 +93,7 @@ class ReleaseTabVisibilityTest(ReleaseTabCase):
         self.client.force_login(self.owner)
         for advance in (False, True):
             if advance:
-                build_pennant_season_service(self.world_b).advance(AdvanceTarget.DAY)
+                build_pennant_season_service(world_scope(self.world_b)).advance(AdvanceTarget.DAY)
             with self.subTest(in_season=advance):
                 response = self.client.get(self.club_url(world_id=self.world_b))
                 content = response.content.decode()
@@ -242,8 +241,8 @@ class ReleaseTabOutlookTest(ReleaseTabCase):
 
     def expected_grade(self, player_id: int) -> str | None:
         """締める処理が AI の材料にするのと同じ値（その年の能力・4月1日の年齢・`TrackRecord` の在籍年数）から導く。"""
-        world = DjangoWorldRepository().find_by_id(self.world_a)
-        scope = WorldScope.pennant(self.world_a)
+        scope = world_scope(self.world_a)
+        world = DjangoWorldRepository(scope.workspace_id).find_by_id(self.world_a)
         team = DjangoTeamRepository(scope).find_by_id(self.team_id())
         player = next(p for p in team.players if p.id == player_id)
         (rating,) = DjangoRatingsRepository(scope).find_by_players([player_id], YEAR)

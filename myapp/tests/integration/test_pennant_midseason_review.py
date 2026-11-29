@@ -24,7 +24,6 @@ from myapp.domain.pennant.ratings import PlayerRatings
 from myapp.domain.pennant.reinforcement import RegistrationKind
 from myapp.domain.pennant.salary import FOREIGN_MIN_SALARY
 from myapp.domain.pennant.schedule import AdvanceTarget
-from myapp.domain.pennant.world import WorldScope
 from myapp.domain.simulation.ratings import PitcherRatings
 from myapp.domain.value_objects import AcquisitionRoute, ContractStatus, Position
 from myapp.infrastructure import orm_models
@@ -37,6 +36,7 @@ from myapp.infrastructure.repositories import (
 )
 from myapp.presentation.views import build_midseason_registration_service, build_pennant_season_service
 
+from ..helpers import world_scope
 from .test_pennant_advance import YEAR, SeasonCase
 
 JUNE_1 = date(YEAR, 6, 1)
@@ -61,7 +61,7 @@ def add_development_pitcher(world_id: int, team_id: int, name: str, number: str,
         signed_as=ContractStatus.DEVELOPMENTAL.value,
         acquired_via=AcquisitionRoute.DEVELOPMENTAL_DRAFT.value,
     )
-    DjangoRatingsRepository(WorldScope.pennant(world_id)).add_all(
+    DjangoRatingsRepository(world_scope(world_id)).add_all(
         [PlayerRatings(player.id, YEAR, PitcherRatings(value, value, value, 60))]
     )
     return player.id
@@ -88,7 +88,7 @@ class MidseasonReviewCase(SeasonCase):
         ]
         cls.weak = add_development_pitcher(world, rival, "ラ育成弱", "199", 1)
         cls.managed_prospect = add_development_pitcher(world, managed, "ホ育成", "101", 95)
-        build_pennant_season_service(world).ensure_schedule()
+        build_pennant_season_service(world_scope(world)).ensure_schedule()
         dates = sorted({fixture.date for fixture in cls.fixtures_of(world)})
         cls.first_game_from = {review: min(d for d in dates if d >= review) for review in (JUNE_1, JULY_1)}
         cls.whole_season = cls.replay(world, lambda: cls.advance(world, AdvanceTarget.SEASON_END))
@@ -209,10 +209,10 @@ class MidseasonForeignSigningReviewTest(MidseasonReviewCase):
                 name=self.signed_name(), stints__team__league__world_id=self.world_a
             )
             self.assertTrue(player.is_foreign_player)
-            ratings = DjangoRatingsRepository(WorldScope.pennant(self.world_a)).find_by_players([player.id], YEAR)
+            ratings = DjangoRatingsRepository(world_scope(self.world_a)).find_by_players([player.id], YEAR)
             self.assertEqual(len(ratings), 1, "獲得した年の能力の行がある")
             # その年の年俸の契約（年額。#40 K1a）
-            (contract,) = DjangoSalaryContractRepository(WorldScope.pennant(self.world_a)).for_players([player.id])
+            (contract,) = DjangoSalaryContractRepository(world_scope(self.world_a)).for_players([player.id])
             self.assertEqual((contract.first_year, contract.last_year), (YEAR, YEAR))
             self.assertGreaterEqual(contract.salary.yen, FOREIGN_MIN_SALARY)
 
@@ -231,7 +231,7 @@ class RosterChangedWhileAdvancingTest(MidseasonReviewCase):
         self.advance(self.world_a, AdvanceTarget.WEEK)
         before = self.snapshot(self.world_a)
         today = self.advance(self.world_a, AdvanceTarget.DAY).today
-        registration = build_midseason_registration_service(self.world_a)
+        registration = build_midseason_registration_service(world_scope(self.world_a))
         next_on = registration.view().next_game_on
         real_play = DaySimulator.play
         promoted = []
@@ -245,15 +245,17 @@ class RosterChangedWhileAdvancingTest(MidseasonReviewCase):
             self.advance(self.world_a, AdvanceTarget.WEEK)
 
         self.assertTrue(promoted)
-        self.assertEqual(build_pennant_season_service(self.world_a)._context_query.last_played_on(), today)
+        self.assertEqual(
+            build_pennant_season_service(world_scope(self.world_a))._context_query.last_played_on(), today
+        )
         self.assertGreater(len(self.snapshot(self.world_a)[0]), len(before[0]))
 
     def test_a_gm_registration_after_the_ai_decided_stops_the_review_before_writing(self):
         """AI が判定日の昇格を決めた後（球団は外で読む）に GM が期中の登録をしたら、AI の昇格を書かずに
         AlreadyAdvanced（外で読んだ古い集約で上書きしない）。判定日の前の日までの試合は残る。"""
-        while build_pennant_season_service(self.world_a)._fixtures.first_date() < JUNE_1:
+        while build_pennant_season_service(world_scope(self.world_a))._fixtures.first_date() < JUNE_1:
             today = self.advance(self.world_a, AdvanceTarget.DAY).today
-        registration = build_midseason_registration_service(self.world_a)
+        registration = build_midseason_registration_service(world_scope(self.world_a))
         next_on = registration.view().next_game_on
         real_decide = review_module.decide_midseason_promotions
         promoted = []
@@ -287,7 +289,9 @@ class RosterChangedWhileAdvancingTest(MidseasonReviewCase):
         self.assertFalse(
             orm_models.PlayerStint.objects.filter(player_id__in=self.strong, promoted_year__isnull=False).exists()
         )
-        self.assertEqual(build_pennant_season_service(self.world_a)._context_query.last_played_on(), today)
+        self.assertEqual(
+            build_pennant_season_service(world_scope(self.world_a))._context_query.last_played_on(), today
+        )
 
 
 class ReviewMaterialsTest(MidseasonReviewCase):
@@ -295,8 +299,7 @@ class ReviewMaterialsTest(MidseasonReviewCase):
 
     def test_squads_list_the_development_players_and_the_registered_count_of_every_club(self):
         squads = {
-            squad.team_id: squad
-            for squad in DjangoDevelopmentRosterQuery(WorldScope.pennant(self.world_a)).squads(YEAR)
+            squad.team_id: squad for squad in DjangoDevelopmentRosterQuery(world_scope(self.world_a)).squads(YEAR)
         }
         rival = orm_models.Team.objects.get(league__world_id=self.world_a, name=self.rival.name).id
         self.assertEqual(len(squads), 2, "世界Aの球団だけ")
@@ -314,7 +317,7 @@ class ReviewMaterialsTest(MidseasonReviewCase):
         self.assertFalse(any(player.is_foreign for player in squad.players))
 
     def test_only_the_given_clubs_of_the_world_are_read_with_their_roster(self):
-        teams = DjangoTeamRepository(WorldScope.pennant(self.world_a))
+        teams = DjangoTeamRepository(world_scope(self.world_a))
         rival = orm_models.Team.objects.get(league__world_id=self.world_a, name=self.rival.name).id
         (team,) = teams.find_by_ids_with_roster([rival])
         self.assertEqual(team.id, rival)
@@ -326,7 +329,7 @@ class ReviewMaterialsTest(MidseasonReviewCase):
     def test_registrations_of_a_year_are_read_only_inside_the_world(self):
         def run():
             self.advance(self.world_a, AdvanceTarget.SEASON_END)
-            mine = DjangoMidseasonRegistrationRepository(WorldScope.pennant(self.world_a))
+            mine = DjangoMidseasonRegistrationRepository(world_scope(self.world_a))
             self.assertEqual(
                 [
                     (r.player_id, r.registered_on)
@@ -341,7 +344,7 @@ class ReviewMaterialsTest(MidseasonReviewCase):
                 [(self.first_game_from[JUNE_1], RegistrationKind.SIGNING)],
             )
             self.assertEqual(mine.find_in_year(YEAR + 1), [])
-            other = DjangoMidseasonRegistrationRepository(WorldScope.pennant(self.world_b))
+            other = DjangoMidseasonRegistrationRepository(world_scope(self.world_b))
             self.assertEqual(other.find_in_year(YEAR), [])
 
         self.replay(self.world_a, run)

@@ -90,7 +90,7 @@ from myapp.domain.pennant.staff import (
     tactics_of,
 )
 from myapp.domain.pennant.ticket_price import TicketPrice, ai_ticket_price
-from myapp.domain.pennant.world import league_priority
+from myapp.domain.pennant.world import WorldScope, league_priority
 from myapp.domain.simulation.game_day import simulated_attendance
 from myapp.domain.simulation.levels import UsageTally
 from myapp.domain.simulation.manager import ClubRoster, SimBatter, SimPitcher, choose_active_roster
@@ -1001,6 +1001,7 @@ def format_managers(managers: dict[int, StaffMember], year: int, changes: int | 
 
 
 def run_seasons(
+    scope: WorldScope,
     league_ids: Sequence[int],
     *,
     seasons: int,
@@ -1009,7 +1010,8 @@ def run_seasons(
     say: Callable[[str], None],
     draft_order: DraftOrderRule = DraftOrderRule.NPB,
 ) -> None:
-    service = build_pennant_world_service()
+    """`scope`（実データの範囲）のリーグから推定し、オフを挟んで N シーズン続ける。DB には書かない。"""
+    service = build_pennant_world_service(scope)
     source = service.load_source(league_ids)
     players = source.active_players
     say(f"実データ {len(source.leagues)} リーグ・{len(players)} 人から初期能力を推定し、{seasons}シーズン続けます。")

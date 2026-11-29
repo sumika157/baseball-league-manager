@@ -1,10 +1,15 @@
 """実データのリーグを分岐して、ペナントの世界（セーブデータ）を作る。
 
-    docker compose exec web python manage.py pennant_create --name "2026年" --league 1 --league 2 --managed-team 1
+    docker compose exec web python manage.py pennant_create --workspace <key> --name "2026年" \
+        --league 1 --league 2 --managed-team 1
 
+分岐元は `--workspace` のワークスペースのリーグだけ（ほかのワークスペースのリーグは見つからないエラー）。
+世界はそのワークスペースに属す。
 写すのはリーグ・球団・選手・**現在の在籍だけ**（加入年は開幕年）。試合と過去の在籍は写さず、
 球場は共有する。実データには何も書かない。作った世界は実データの画面・集計・管理画面に現れない。
 消すときは `pennant_delete --world <id>`。
+**ワークスペースの上限（世界の数と試合の枠。`WorkspaceQuota`）は見ない**（運営者の道具。上限は世界の作成の画面だけが見る。
+`--owner` を付けても、そのワークスペースの上限を超えて作れる）。
 `--postseason` はポストシーズンの方式（既定は `npb`＝CS と日本シリーズ。新しい世界の既定）。
 `--draft-order` はドラフトの指名順の規則（既定は `npb`＝NPB 方式）。
 """
@@ -23,6 +28,7 @@ from myapp.domain.exceptions import DomainError
 from myapp.domain.pennant.draft_order import DraftOrderRule
 from myapp.domain.pennant.postseason import PostseasonFormat
 from myapp.domain.pennant.world import MAX_SEED
+from myapp.management.workspaces import add_workspace_argument, real_scope_for_key
 from myapp.presentation.views import build_pennant_world_service
 
 # `--postseason` の値。方式の選択肢の出典は `PostseasonFormat`（ここは綴りの対応だけ）
@@ -40,6 +46,7 @@ class Command(BaseCommand):
     help = "実データのリーグを分岐して、ペナントの世界を作る"
 
     def add_arguments(self, parser: Any) -> None:
+        add_workspace_argument(parser, help="分岐元のリーグのワークスペースの key（必須）。世界はここに属す")
         parser.add_argument("--name", required=True, help="世界の名前")
         parser.add_argument(
             "--league",
@@ -48,7 +55,7 @@ class Command(BaseCommand):
             action="append",
             required=True,
             metavar="ID",
-            help="分岐元の実データのリーグ id（複数回指定できる）",
+            help="分岐元の実データのリーグ id（--workspace のリーグ。複数回指定できる）",
         )
         parser.add_argument("--year", type=int, default=date.today().year, help="開幕年（既定は今年）")
         parser.add_argument("--seed", type=int, default=None, help="乱数のシード（既定は無作為）")
@@ -80,6 +87,7 @@ class Command(BaseCommand):
         )
 
     def handle(self, *args: Any, **options: Any) -> None:
+        scope = real_scope_for_key(options["workspace"])
         owner_id = None
         if options["owner"]:
             user = get_user_model().objects.filter(username=options["owner"]).first()
@@ -91,7 +99,7 @@ class Command(BaseCommand):
 
         started = time.perf_counter()
         try:
-            created = build_pennant_world_service().create_world(
+            created = build_pennant_world_service(scope).create_world(
                 name=options["name"],
                 owner_id=owner_id,
                 source_league_ids=options["leagues"],

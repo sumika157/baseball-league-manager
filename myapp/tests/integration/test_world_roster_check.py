@@ -10,17 +10,17 @@ from myapp.domain.exceptions import InvalidWorld
 from myapp.infrastructure import orm_models
 from myapp.presentation.views import build_pennant_world_service, build_roster_service
 
-from ..helpers import register_playable_support
+from ..helpers import make_league, real_scope, register_playable_support
 
 START = 2030
 
 
 class RosterCheckTest(TestCase):
     def setUp(self):
-        self.league = orm_models.League.objects.create(name="検査リーグ")
+        self.league = make_league(name="検査リーグ")
         self.home = orm_models.Team.objects.create(league=self.league, name="十分な球団")
         self.short = orm_models.Team.objects.create(league=self.league, name="足りない球団")
-        self.roster = build_roster_service()
+        self.roster = build_roster_service(real_scope())
         register_playable_support(self.roster, self.home)
 
     def _create(self, **overrides):
@@ -31,7 +31,7 @@ class RosterCheckTest(TestCase):
             "start_year": START,
             "seed": 1,
         } | overrides
-        return build_pennant_world_service().create_world(**arguments)
+        return build_pennant_world_service(real_scope()).create_world(**arguments)
 
     def _assert_nothing_left(self):
         self.assertEqual(orm_models.PennantWorld.objects.count(), 0)
@@ -59,7 +59,7 @@ class RosterCheckTest(TestCase):
 
     def test_the_schedule_version_is_checked_too(self):
         with self.assertRaises(InvalidWorld):
-            build_pennant_world_service().create_world_with_schedule(
+            build_pennant_world_service(real_scope()).create_world_with_schedule(
                 name="検査",
                 owner_id=None,
                 source_league_ids=[self.league.id],
@@ -154,8 +154,8 @@ class RosterCheckTest(TestCase):
     def test_the_strictest_foreign_rules_of_the_chosen_leagues_apply_to_every_team(self):
         """外国人枠の緩いリーグの球団も、一緒に選んだリーグの厳しい枠で見る（交流戦はどのリーグとも当たる）。"""
         register_playable_support(self.roster, self.short)
-        strict = orm_models.League.objects.create(
-            name="厳しいリーグ",
+        strict = make_league(
+            "厳しいリーグ",
             foreign_active_limit=2,
             foreign_active_pitcher_limit=None,
             foreign_active_batter_limit=None,

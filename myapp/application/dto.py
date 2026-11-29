@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime
 
 from ..domain.entities import jersey_number_in, winning_team_id
 from ..domain.pennant.awards import Award
@@ -30,6 +30,12 @@ from ..domain.pennant.ticket_price import TicketPrice
 from ..domain.services.free_agency import SERVICE_DAYS_PER_SEASON
 from ..domain.services.rankings import Title
 from ..domain.services.roster_analysis import NEUTRAL_CATEGORY, ColorCategory
+from ..domain.setup import (
+    league_change_blocker,
+    league_deletion_blocker,
+    stadium_deletion_blocker,
+    team_deletion_blocker,
+)
 from ..domain.simulation.fatigue import FatigueLevel
 from ..domain.simulation.ratings import BatterRatings, PitcherRatings, RatingEmphasis, RatingGrade
 from ..domain.value_objects import (
@@ -48,7 +54,15 @@ from ..domain.value_objects import (
     PitchingLine,
     Position,
     Profile,
+    StadiumProfile,
     attendance_label,
+)
+from ..domain.workspace import (
+    InvitedRole,
+    Visibility,
+    WorkspaceAccess,
+    WorkspaceRole,
+    workspace_deletion_blocker,
 )
 
 
@@ -732,7 +746,11 @@ class StandingRow:
 
 @dataclass(frozen=True)
 class PlayerSearchRow:
-    """選手検索の1行。所属が分からなくても名前でたどり着けるようにする。"""
+    """選手検索の1行。所属が分からなくても名前でたどり着けるようにする。
+
+    検索は範囲の選手（範囲のリーグの球団に在籍の行がある選手）だけを引く。在籍の無い選手はサイトには出ない
+    （管理画面だけに出る。`infrastructure/scoping.py` の `players_in`）。退団した選手は在籍の行があるので出る。
+    """
 
     id: int
     name: str
@@ -958,25 +976,6 @@ class LeagueDetail:
 
 
 @dataclass(frozen=True)
-class AdminOverview:
-    """管理画面トップに出す概況。
-
-    「いま何件あるか」と「手当てが必要なデータはどれか」に絞る。
-    成績のランキングはサイト側のダッシュボードの役割なので、ここには置かない。
-    """
-
-    league_count: int
-    team_count: int
-    player_count: int
-    batter_count: int
-    pitcher_count: int
-    # 手当てが必要なもの
-    players_without_stats: int
-    retired_count: int
-    teams_without_players: int
-
-
-@dataclass(frozen=True)
 class RankingEntry:
     """ランキングの1行。"""
 
@@ -1116,6 +1115,35 @@ class FreeAgentDeclarationRow:
 
 
 @dataclass(frozen=True)
+class ProfileInput:
+    """選手のプロフィールの入力（15項目。ドラフトは年・順位・育成の3欄）。
+
+    選手の編集画面のフォームが作って `RosterService.update_player` に渡し、編集画面の初期値として
+    `PlayerDetail.profile` でも返す。値の検査（身長の上限・ドラフトの年など）は application が
+    domain の `Profile`・`DraftPick` を組み立てるときに行う（`application/player_profile.py`）。
+    投打と前所属は表記（「右」「マイナー」など）で、空は未設定。
+    """
+
+    name_kana: str = ""
+    back_name: str = ""
+    birth_date: date | None = None
+    throws: str = ""
+    bats: str = ""
+    height_cm: int | None = None
+    weight_kg: int | None = None
+    birthplace: str = ""
+    draft_year: int | None = None
+    draft_round: int | None = None
+    is_development_draft: bool = False
+    high_school: str = ""
+    university: str = ""
+    corporate_team: str = ""
+    nationality: str = ""
+    is_foreign_player: bool = False
+    foreign_background: str = ""
+
+
+@dataclass(frozen=True)
 class PlayerDetail:
     """選手編集画面で使う詳細。"""
 
@@ -1180,6 +1208,8 @@ class PlayerDetail:
     runs_allowed: int = 0
     # FA 宣言（新しい年が先）。編集画面の追加・削除と個人ページの表示に使う
     fa_declarations: list[FreeAgentDeclarationRow] = field(default_factory=list)
+    # プロフィール（編集画面の初期値）
+    profile: ProfileInput = field(default_factory=ProfileInput)
 
 
 @dataclass(frozen=True)
@@ -1767,12 +1797,32 @@ class PennantWorldList:
 
     mine: list[PennantWorldListRow]
     others: list[PennantWorldListRow]
-    # 1人が持てる世界の数（上限に達したら作成フォームを出さない）
-    world_limit: int
+
+
+@dataclass(frozen=True)
+class PennantWorldQuota:
+    """世界の一覧に、世界を作れる人（持ち主・編集者）にだけ出す、ワークスペースの使用量と上限（W6 #82）。
+
+    使用量は作成の検査と同じ数え方（`WorldRepository.usage()`。作成者を問わず、このワークスペースの世界だけ）。
+    """
+
+    world_count: int
+    max_worlds: int
+    # 見込みの試合数（10シーズンぶんの公式戦）の合計と上限
+    reserved_games: int
+    max_games: int
+    # 作成フォームの代わりに出す理由（作れるなら None。文言の出典は `WorkspaceQuota`）
+    blocker: str | None
+    # 分岐元に選べるリーグごとの見込みの試合数（リーグの id → 試合数。フォームのリーグの横に出す）
+    league_reserves: Mapping[int, int]
 
     @property
-    def at_limit(self) -> bool:
-        return len(self.mine) >= self.world_limit
+    def reserved_games_display(self) -> str:
+        return f"{self.reserved_games:,}"
+
+    @property
+    def max_games_display(self) -> str:
+        return f"{self.max_games:,}"
 
 
 @dataclass(frozen=True)
@@ -3938,6 +3988,219 @@ class AwardRow:
             team_id=self.team_id,
             value=self.value,
         )
+
+
+@dataclass(frozen=True)
+class WorkspaceContext:
+    """URL の key から解決した、1回の要求のワークスペース（`WorkspaceAccessQuery.resolve`）。
+
+    権限の判定は値オブジェクト `WorkspaceAccess` が持つ（包んでよいのは値オブジェクトだけ。集約は包まない）。
+    """
+
+    workspace_id: int
+    key: str
+    name: str
+    access: WorkspaceAccess
+
+    @property
+    def visibility(self) -> Visibility:
+        """公開範囲。出典は `access` の1か所（同じ値を2つの欄に持たない）。"""
+        return self.access.visibility
+
+
+@dataclass(frozen=True)
+class WorkspaceRow:
+    """`/` の一覧の1行。自分が持ち主・編集者・チーム担当として入っているワークスペース。"""
+
+    key: str
+    name: str
+    visibility: Visibility
+    role: WorkspaceRole
+
+
+@dataclass(frozen=True)
+class OperatorWorkspaceRow:
+    """運営向けの概況の、試合の多いワークスペースの1行。"""
+
+    workspace_id: int
+    key: str
+    name: str
+    owner_name: str
+    game_count: int
+
+
+@dataclass(frozen=True)
+class OperatorOverview:
+    """管理画面のトップに出す、運営向けの全ワークスペースの概況（W2 T2）。
+
+    数字は管理画面の一覧（全ワークスペースの実データ）と同じ行を数える。ペナントの世界の行は数えない。
+    「いま何件あるか」と「大きいワークスペースはどれか」に絞る。成績のランキングはサイト側の役割なので置かない。
+    """
+
+    workspace_count: int
+    public_workspace_count: int
+    private_workspace_count: int
+    user_count: int
+    league_count: int
+    team_count: int
+    player_count: int
+    game_count: int
+    # 試合の多い順（同数は古い順）に最大 `OPERATOR_TOP_WORKSPACES` 件
+    top_workspaces: list[OperatorWorkspaceRow]
+
+
+# --- ワークスペースのメンバーと招待（W4 #80）---
+#
+# 役割は保存せず、持ち主・編集者の行・担当の中間表から導く（重なった行は上の役割だけ。`members_from_rows`）。
+
+
+@dataclass(frozen=True)
+class MemberRow:
+    """メンバーの画面の1行。持ち主・編集者・チーム担当（担当チームつき）。"""
+
+    user_id: int
+    username: str
+    role: WorkspaceRole
+    # チーム担当のときだけ持つ（チームの表示順）。持ち主・編集者は空
+    team_ids: tuple[int, ...] = ()
+    team_names: tuple[str, ...] = ()
+
+    @property
+    def is_owner(self) -> bool:
+        """持ち主の行（役割の変更と除名を出さない）。"""
+        return self.role is WorkspaceRole.OWNER
+
+
+@dataclass(frozen=True)
+class InvitationRow:
+    """未使用で期限内の招待の1行（取消の対象）。トークンは持たない（ダイジェストしか保存しないので見せられない）。"""
+
+    invitation_id: int
+    role: InvitedRole
+    team_names: tuple[str, ...]
+    expires_at: datetime
+    created_at: datetime
+
+
+@dataclass(frozen=True)
+class IssuedInvitation:
+    """発行した直後の招待。**トークンを持つのはこれだけ**（リンクを見せられるのは発行の直後1回だけ）。"""
+
+    invitation_id: int
+    token: str
+    role: InvitedRole
+    expires_at: datetime
+
+
+@dataclass(frozen=True)
+class InvitationPreview:
+    """招待のリンクを開いた人に見せる中身（`InvitationPreviewQuery`）。使える招待のときだけ作る。"""
+
+    workspace_key: str
+    workspace_name: str
+    role: InvitedRole
+    team_names: tuple[str, ...]
+    expires_at: datetime
+    # 開いた人が既にメンバー（持ち主を含む）か。メンバーなら受諾のボタンを出さない。未ログインは False
+    is_member: bool
+
+
+@dataclass(frozen=True)
+class WorkspaceWorldRow:
+    """削除の確認に出す、ワークスペースに残っているペナントの世界の1つ（先に消してもらう世界）。"""
+
+    world_id: int
+    name: str
+    # 世界の持ち主の利用者名。持ち主が消えた世界は None
+    owner_name: str | None
+
+
+@dataclass(frozen=True)
+class WorkspaceContents:
+    """ワークスペースの削除の確認に出す、消えるものの規模（`WorkspaceManagementQuery.contents`）。
+
+    件数は実データの範囲（`WorldScope.real(ws)`）のもの。世界は消せない理由の材料（1つでもあれば消せない）。
+    """
+
+    league_count: int
+    team_count: int
+    player_count: int
+    game_count: int
+    worlds: tuple[WorkspaceWorldRow, ...]
+
+    @property
+    def deletion_blocker(self) -> str | None:
+        """消せない理由（消せるなら None。出典は domain の `workspace_deletion_blocker`）。"""
+        return workspace_deletion_blocker(len(self.worlds))
+
+
+# --- 登録（リーグ・チーム・球場。W3 #79）---
+#
+# 消せない理由は保存せず、参照クエリが数えた件数から domain の規則（`domain/setup.py`）で作る。
+# 同じ規則をリポジトリの削除も通すので、一覧で「消せる」と出た行は、その時点では消せる。
+
+
+@dataclass(frozen=True)
+class LeagueSetupRow:
+    """登録画面のリーグの1行（一覧と編集フォームの初期値）。"""
+
+    league_id: int
+    name: str
+    display_order: int
+    foreign_rules: ForeignPlayerRules
+    # 支配下選手の登録上限。None は無制限
+    registered_player_limit: int | None
+    team_count: int
+
+    @property
+    def deletion_blocker(self) -> str | None:
+        """消せない理由（消せるなら None）。"""
+        return league_deletion_blocker(self.team_count)
+
+
+@dataclass(frozen=True)
+class TeamSetupRow:
+    """登録画面のチームの1行（一覧と編集フォームの初期値）。本拠地は範囲の球場だけを読む（範囲の外なら本拠地なし）。"""
+
+    team_id: int
+    name: str
+    league_id: int
+    league_name: str
+    display_order: int
+    home_stadium_id: int | None
+    home_stadium_name: str | None
+    stint_count: int
+    captaincy_count: int
+    game_count: int
+    # 消すと外れる担当者の数（削除の確認に出す）
+    manager_count: int
+
+    @property
+    def deletion_blocker(self) -> str | None:
+        """消せない理由（消せるなら None）。"""
+        return team_deletion_blocker(self.stint_count, self.captaincy_count, self.game_count)
+
+    @property
+    def league_change_blocker(self) -> str | None:
+        """所属リーグを変えられない理由（変えられるなら None）。"""
+        return league_change_blocker(self.game_count)
+
+
+@dataclass(frozen=True)
+class StadiumSetupRow:
+    """登録画面の球場の1行（一覧と編集フォームの初期値）。"""
+
+    stadium_id: int
+    name: str
+    profile: StadiumProfile
+    # 本拠地にしている実データのチームの数と、ペナントの世界の球団の数（世界は球場を共有する）
+    real_home_team_count: int
+    world_home_team_count: int
+
+    @property
+    def deletion_blocker(self) -> str | None:
+        """消せない理由（消せるなら None）。"""
+        return stadium_deletion_blocker(self.real_home_team_count, self.world_home_team_count)
 
 
 # --- 首脳陣（#210 M1） ---

@@ -11,16 +11,15 @@ from django.contrib.auth.models import User
 from django.contrib.messages import get_messages
 from django.db import connection
 from django.test.utils import CaptureQueriesContext
-from django.urls import reverse
 
 from myapp.domain.pennant.club_plan import ClubPlan, LineupChoice, PlanSection
 from myapp.domain.pennant.schedule import AdvanceTarget
-from myapp.domain.pennant.world import WorldScope
 from myapp.domain.value_objects import FieldingPosition
 from myapp.infrastructure import orm_models
 from myapp.infrastructure.repositories import DjangoClubPlanRepository
 from myapp.presentation.views import build_pennant_offseason_service, build_pennant_season_service
 
+from ..helpers import make_editor, world_scope, ws_url
 from .test_pennant_advance import YEAR
 from .test_pennant_home import HomeCase
 
@@ -37,13 +36,13 @@ class ScreenCase(HomeCase):
     def setUpTestData(cls):
         super().setUpTestData()
         orm_models.PennantWorld.objects.filter(id=cls.world_b).update(owner_id=cls.owner.id)
-        build_pennant_season_service(cls.world_a).advance(AdvanceTarget.SEASON_END)
+        build_pennant_season_service(world_scope(cls.world_a)).advance(AdvanceTarget.SEASON_END)
 
     def close_url(self, world_id=None) -> str:
-        return reverse("pennant_close_season", args=[self.world_a if world_id is None else world_id])
+        return ws_url("pennant_close_season", self.world_a if world_id is None else world_id)
 
     def offseason_url(self, year=YEAR, world_id=None) -> str:
-        return reverse("pennant_offseason", args=[self.world_a if world_id is None else world_id, year])
+        return ws_url("pennant_offseason", self.world_a if world_id is None else world_id, year)
 
     def post_close(self, expected="2026", world_id=None):
         return self.client.post(self.close_url(world_id), {"expected_year": expected})
@@ -62,7 +61,7 @@ class ScreenCase(HomeCase):
             mock.patch(DECIDE_RETIREMENTS, return_value=tuple(retiring)),
             mock.patch(DECIDE_RELEASES, return_value=()),
         ):
-            return build_pennant_offseason_service(self.world_a).close_season(expected_year=YEAR)
+            return build_pennant_offseason_service(world_scope(self.world_a)).close_season(expected_year=YEAR)
 
 
 class CloseCardTest(ScreenCase):
@@ -88,7 +87,7 @@ class CloseCardTest(ScreenCase):
         self.client.force_login(self.owner)
         self.assertNotIn(self.close_url(self.world_b), self.client.get(self.home_url(self.world_b)).content.decode())
 
-        build_pennant_season_service(self.world_b).advance(AdvanceTarget.DAY)
+        build_pennant_season_service(world_scope(self.world_b)).advance(AdvanceTarget.DAY)
         content = self.client.get(self.home_url(self.world_b)).content.decode()
         self.assertNotIn(self.close_url(self.world_b), content)
         self.assertIn(self.advance_url(self.world_b), content)
@@ -180,9 +179,9 @@ class CloseSeasonPostTest(ScreenCase):
 
                 self.assertRedirects(response, self.offseason_url(YEAR), fetch_redirect_response=False)
 
-    def test_an_admin_who_is_not_the_owner_gets_403(self):
-        admin = User.objects.create_superuser("root", password="x")
-        self.client.force_login(admin)
+    def test_an_editor_who_is_not_the_owner_gets_403(self):
+        """ワークスペースの編集者でも、世界の作成者でなければ締められない。"""
+        self.client.force_login(make_editor(User.objects.create_user("editor", password="x")))
 
         self.assertEqual(self.post_close().status_code, 403)
         self.assertEqual(orm_models.PennantPlayerRatings.objects.filter(year=YEAR + 1).count(), 0)
@@ -209,7 +208,7 @@ class CloseSeasonPostTest(ScreenCase):
         assert team_id is not None
         players = self.managed_players(12)
         retiring, others = players[0], players[1:]
-        DjangoClubPlanRepository(WorldScope.pennant(self.world_a)).save(
+        DjangoClubPlanRepository(world_scope(self.world_a)).save(
             ClubPlan(
                 team_id,
                 active_ids=tuple(players),
@@ -268,7 +267,7 @@ class OffseasonResultTest(ScreenCase):
         retiring = self.managed_players(1)
         self.close_with(retiring)
         team_id = orm_models.PennantWorld.objects.get(id=self.world_a).managed_team_id
-        link = reverse("pennant_player_detail", args=[self.world_a, team_id, retiring[0]])
+        link = ws_url("pennant_player_detail", self.world_a, team_id, retiring[0])
 
         self.assertIn(link, self.client.get(self.offseason_url()).content.decode())
         self.assertEqual(self.client.get(link).status_code, 200)
@@ -287,7 +286,7 @@ class OffseasonResultTest(ScreenCase):
         content = response.content.decode()
         self.assertTrue(other_names)
         # 世界Bの選手は、名前が世界Aと同じ（分岐元が同じ）。ここでは世界Bの id のリンクが出ないことで見る
-        self.assertNotIn(f"/pennant/{self.world_b}/", content)
+        self.assertNotIn(ws_url("pennant_world", self.world_b), content)
 
     def test_a_league_of_another_world_or_the_real_data_is_not_opened(self):
         """`?league=` に実在する別の世界・実データのリーグを渡しても、その中身は出さない。"""
@@ -325,7 +324,7 @@ class HomeAfterCloseTest(ScreenCase):
         self.assertIn("順位表（2026年）", content, "順位表は前年の最終順位")
         self.assertIn("2026年のタイトル", content)
         world_league = orm_models.League.objects.get(world_id=self.world_a)
-        titles = reverse("pennant_league_titles_by_year", args=[self.world_a, world_league.id, YEAR])
+        titles = ws_url("pennant_league_titles_by_year", self.world_a, world_league.id, YEAR)
         self.assertIn(titles, content, "タイトル一覧は前年を指す")
         self.assertNotIn(self.close_url(), content)
 
@@ -334,7 +333,7 @@ class HomeAfterCloseTest(ScreenCase):
         content = self.client.get(self.home_url()).content.decode()
         self.assertIn(self.advance_url(), content)
 
-        build_pennant_season_service(self.world_a).advance(AdvanceTarget.DAY)
+        build_pennant_season_service(world_scope(self.world_a)).advance(AdvanceTarget.DAY)
         after = self.client.get(self.home_url()).content.decode()
         self.assertIn("順位表（2027年）", after)
         self.assertNotIn(self.offseason_url(), after)
@@ -344,7 +343,7 @@ class RatingsHistoryTest(ScreenCase):
     def history_url(self, player_id: int) -> str:
         stint = orm_models.PlayerStint.objects.filter(player_id=player_id).order_by("-from_year").first()
         assert stint is not None, "選手には在籍がある"
-        return reverse("pennant_player_detail", args=[self.world_a, stint.team_id, player_id])
+        return ws_url("pennant_player_detail", self.world_a, stint.team_id, player_id)
 
     def test_the_first_season_shows_a_single_row(self):
         player = self.managed_players(1)[0]
@@ -383,7 +382,7 @@ class RatingsHistoryTest(ScreenCase):
         team = self.home
         stint = orm_models.PlayerStint.objects.filter(team=team).first()
         assert stint is not None
-        response = self.client.get(reverse("player_detail", args=[team.id, stint.player_id]))
+        response = self.client.get(ws_url("player_detail", team.id, stint.player_id))
         self.assertNotIn("能力の推移", response.content.decode())
 
 

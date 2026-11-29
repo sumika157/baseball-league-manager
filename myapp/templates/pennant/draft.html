@@ -1,5 +1,5 @@
 {% extends 'myapp/base.html' %}
-{% load sorting %}
+{% load scoped sorting %}
 
 {% block title %}{{ year }}年ドラフト会議 - {{ world.name }} - ペナント - Baseball Manager{% endblock %}
 
@@ -33,7 +33,7 @@
     <div class="card-body">
       <p class="mb-3">会議を始めた後に、候補か指名の人数が変わったため、保存した会議を続けられません。会議をやり直してください（指名はすべて消え、もう一度始めます）。</p>
       {% if is_owner %}
-        <form method="post" action="{% url 'pennant_draft_act' world.world_id year 'reset' %}">
+        <form method="post" action="{% workspace_url 'pennant_draft_act' world.world_id year 'reset' %}">
           {% csrf_token %}
           <input type="hidden" name="expected_seq" value="{{ draft.last_seq }}">
           <button type="submit" class="btn btn-primary">会議をやり直す</button>
@@ -48,7 +48,7 @@
       <p class="mb-2">各球団の新人の人数（引退・戦力外・新外国人から決まります）と候補を確定し、1巡ずつ指名します。あなたの番まではほかの球団が進めます。</p>
       <p class="mb-3 stat-muted">会議を始めると、今年の戦力外の指名とドラフトの指名順の規則は変えられません。会議を開かずにシーズンを締めると、あなたの球団のドラフトもお任せになります。</p>
       {% if is_owner %}
-        <form method="post" action="{% url 'pennant_draft_act' world.world_id year 'start' %}">
+        <form method="post" action="{% workspace_url 'pennant_draft_act' world.world_id year 'start' %}">
           {% csrf_token %}
           <button type="submit" class="btn btn-primary">{{ year }}年のドラフト会議を始める</button>
         </form>
@@ -65,7 +65,7 @@
         {% if draft.is_my_turn %}
           {% if draft.can_delegate %}
             <p class="mb-2">この巡で指名できる候補がいません。この番を任せると、新しい候補を足して指名します。</p>
-            <form method="post" action="{% url 'pennant_draft_act' world.world_id year 'delegate' %}" class="mb-3">
+            <form method="post" action="{% workspace_url 'pennant_draft_act' world.world_id year 'delegate' %}" class="mb-3">
               {% csrf_token %}
               <input type="hidden" name="expected_seq" value="{{ draft.last_seq }}">
               <button type="submit" class="btn btn-primary">この番を任せる</button>
@@ -74,7 +74,7 @@
             <p class="mb-2">下の候補から{% if draft.turn.is_bid %}入札{% else %}指名{% endif %}する選手を選んでください。{% if draft.turn.is_bid %}入札が重なったら抽選で、外れたらもう一度入札します。{% endif %}</p>
           {% endif %}
           {% if draft.can_pass %}
-            <form method="post" action="{% url 'pennant_draft_act' world.world_id year 'pass' %}" class="mb-3">
+            <form method="post" action="{% workspace_url 'pennant_draft_act' world.world_id year 'pass' %}" class="mb-3">
               {% csrf_token %}
               <input type="hidden" name="expected_seq" value="{{ draft.last_seq }}">
               <button type="submit" class="btn btn-secondary">{% if draft.turn.is_development %}育成の{% else %}本指名の{% endif %}選択を終える</button>
@@ -82,7 +82,7 @@
             </form>
           {% endif %}
         {% endif %}
-        <form method="post" action="{% url 'pennant_draft_act' world.world_id year 'auto' %}">
+        <form method="post" action="{% workspace_url 'pennant_draft_act' world.world_id year 'auto' %}">
           {% csrf_token %}
           <input type="hidden" name="expected_seq" value="{{ draft.last_seq }}">
           <button type="submit" class="btn btn-secondary">残りをお任せにする</button>
@@ -91,7 +91,7 @@
       </div>
     </div>
   {% elif draft.is_finished %}
-    <div class="alert alert-secondary" id="draft-finished">会議は終わりました。{% if is_owner %}<a href="{% url 'pennant_world' world.world_id %}" class="alert-link">GM ホームでシーズンを締める</a>と、新人が入団します。{% else %}シーズンを締めると、新人が入団します。{% endif %}</div>
+    <div class="alert alert-secondary" id="draft-finished">会議は終わりました。{% if is_owner %}<a href="{% workspace_url 'pennant_world' world.world_id %}" class="alert-link">GM ホームでシーズンを締める</a>と、新人が入団します。{% else %}シーズンを締めると、新人が入団します。{% endif %}</div>
   {% endif %}
 
   {% if draft.is_in_progress %}
@@ -110,7 +110,7 @@
           </select>
           <button type="submit" class="btn btn-secondary btn-sm">絞り込む</button>
         </form>
-        {% if is_owner and draft.is_my_turn %}<form method="post" action="{% url 'pennant_draft_act' world.world_id year 'nominate' %}">
+        {% if is_owner and draft.is_my_turn %}<form method="post" action="{% workspace_url 'pennant_draft_act' world.world_id year 'nominate' %}">
           {% csrf_token %}
           <input type="hidden" name="expected_seq" value="{{ draft.last_seq }}">
           {% if current_sort %}<input type="hidden" name="sort" value="{{ current_sort }}"><input type="hidden" name="dir" value="{% if current_descending %}desc{% else %}asc{% endif %}">{% endif %}

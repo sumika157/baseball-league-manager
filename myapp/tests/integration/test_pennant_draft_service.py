@@ -30,16 +30,16 @@ from myapp.domain.pennant.draft_order import DraftOrderRule
 from myapp.domain.pennant.draft_record import DraftMeetingStatus, DraftRecord
 from myapp.domain.pennant.offseason import prepare_meeting
 from myapp.domain.pennant.postseason import PostseasonFormat
-from myapp.domain.pennant.world import WorldScope
 from myapp.domain.value_objects import AcquisitionRoute, Position
 from myapp.infrastructure import orm_models
-from myapp.infrastructure.repositories import DjangoDraftRepository, DjangoWorldRepository
+from myapp.infrastructure.repositories import DjangoDraftRepository
 from myapp.presentation.views import (
     build_pennant_draft_service,
     build_pennant_offseason_service,
     build_pennant_settings_service,
 )
 
+from ..helpers import world_ledger, world_scope
 from .test_pennant_midseason import add_development
 from .world_case import YEAR, PostseasonWorldCase
 
@@ -50,16 +50,16 @@ class DraftServiceCase(PostseasonWorldCase):
         return self.none_world
 
     def service(self, world_id: int | None = None):
-        return build_pennant_draft_service(world_id or self.world_id)
+        return build_pennant_draft_service(world_scope(world_id or self.world_id))
 
     def offseason(self):
-        return build_pennant_offseason_service(self.world_id)
+        return build_pennant_offseason_service(world_scope(self.world_id))
 
     def record(self) -> DraftRecord | None:
-        return DjangoDraftRepository(WorldScope.pennant(self.world_id)).find(YEAR)
+        return DjangoDraftRepository(world_scope(self.world_id)).find(YEAR)
 
     def managed(self) -> int:
-        team_id = DjangoWorldRepository().find_by_id(self.world_id).managed_team_id
+        team_id = world_ledger().find_by_id(self.world_id).managed_team_id
         assert team_id is not None
         return team_id
 
@@ -121,7 +121,7 @@ class OpeningTest(DraftServiceCase):
         self.assertFalse(any(row.taken_by for row in view.prospects), "1位の入札は抽選まで確定しない")
         self.assertTrue(view.round_rows)
         # 人数の幅は、締める処理と同じ入力から同じ関数で計算したもの
-        world = DjangoWorldRepository().find_by_id(self.world_id)
+        world = world_ledger().find_by_id(self.world_id)
         inputs = self.offseason()._inputs.read(world, YEAR)
         prepared = prepare_meeting(
             inputs.clubs,
@@ -240,7 +240,7 @@ class CloseWithTheMeetingTest(DraftServiceCase):
 
     def test_the_gms_pick_becomes_a_rookie_and_the_meeting_is_removed(self):
         """入札の無い規則（完全ウェーバー）で、GM が選んだ候補が自軍の新人になる（抽選で外れない）。"""
-        build_pennant_settings_service(self.world_id).change_draft_order_rule(DraftOrderRule.WAIVER)
+        build_pennant_settings_service(world_scope(self.world_id)).change_draft_order_rule(DraftOrderRule.WAIVER)
         view = self.start()
         chosen = [row for row in view.prospects if row.selectable][-1]
         step = self.service().nominate(chosen.key, expected_year=YEAR, expected_seq=view.last_seq)
@@ -402,17 +402,17 @@ class LocksTest(DraftServiceCase):
     def test_the_postseason_format_is_fixed_while_the_meeting_lasts(self):
         """会議はポストシーズンの後に開く（#297 Q1）。会議を始めた後に方式「なし」から変えると、ポストシーズンの前に
         始めた会議になるので変えられない。"""
-        settings = build_pennant_settings_service(self.world_id)
+        settings = build_pennant_settings_service(world_scope(self.world_id))
         self.assertTrue(settings.view().can_change)
         self.start()
 
         self.assertIn("ドラフト会議", settings.view().blocker)
         with self.assertRaises(PostseasonFormatLocked):
             settings.change_postseason_format(PostseasonFormat.NPB)
-        self.assertIs(DjangoWorldRepository().find_by_id(self.world_id).postseason_format, PostseasonFormat.NONE)
+        self.assertIs(world_ledger().find_by_id(self.world_id).postseason_format, PostseasonFormat.NONE)
 
     def test_the_rule_is_fixed_while_the_meeting_lasts(self):
-        settings = build_pennant_settings_service(self.world_id)
+        settings = build_pennant_settings_service(world_scope(self.world_id))
         self.start()
 
         self.assertIn("ドラフト会議", settings.view().draft_order_blocker)

@@ -2,12 +2,9 @@
 
 from datetime import date
 
-from django.urls import reverse
-
 from myapp.domain import services as domain_services
 from myapp.domain.entities import Game
 from myapp.domain.exceptions import InvalidGame
-from myapp.domain.pennant.world import WorldScope
 from myapp.domain.value_objects import (
     BattingLine,
     GameStage,
@@ -19,10 +16,7 @@ from myapp.infrastructure.repositories import (
     DjangoGameRepository,
 )
 
-from ..helpers import (
-    TEST_YEAR,
-    play_game,
-)
+from ..helpers import TEST_YEAR, make_league, play_game, real_scope, ws_url
 from .base import BaseCase
 
 
@@ -36,7 +30,7 @@ class MatchupViewTest(BaseCase):
         play_game(self.team, self.rival, home_score=5, away_score=3, day=1)
         play_game(self.team, self.rival, home_score=2, away_score=1, day=2)
         play_game(self.third, self.team, home_score=6, away_score=0, day=3)
-        self.url = reverse("league_detail", args=[self.league.id])
+        self.url = ws_url("league_detail", self.league.id)
 
     def _table(self):
         return self.league_view.get_league_detail(self.league.id).matchups
@@ -86,7 +80,7 @@ class MatchupViewTest(BaseCase):
         self.assertEqual(row.total_label, "0-1-0")
 
     def test_league_without_games_has_no_table(self):
-        empty = orm_models.League.objects.create(name="無試合リーグ")
+        empty = make_league(name="無試合リーグ")
         orm_models.Team.objects.create(league=empty, name="新チーム")
 
         self.assertIsNone(self.league_view.get_league_detail(empty.id).matchups)
@@ -102,7 +96,7 @@ class MonthlySplitViewTest(BaseCase):
         self._play(month=4, day=1, at_bats=4, singles=1)
         self._play(month=4, day=2, at_bats=4, singles=1)
         self._play(month=5, day=1, at_bats=4, singles=3)
-        self.url = reverse("player_detail", args=[self.team.id, self.player.id])
+        self.url = ws_url("player_detail", self.team.id, self.player.id)
 
     def _play(self, *, month, day, **line):
         game = Game(
@@ -115,7 +109,7 @@ class MonthlySplitViewTest(BaseCase):
             away_score=0,
         )
         game.record_batting(self.player.id, BattingLine(**line), team_id=game.home_team_id)
-        DjangoGameRepository(WorldScope.real()).save(game)
+        DjangoGameRepository(real_scope()).save(game)
 
     def _months(self, player_id=None):
         profile = self.team_view.get_player_profile(self.team.id, player_id or self.player.id)
@@ -146,7 +140,7 @@ class MonthlySplitViewTest(BaseCase):
         self.assertContains(response, "2026年4月")
 
     def test_page_of_a_player_without_games_omits_the_table(self):
-        response = self.client.get(reverse("player_detail", args=[self.team.id, self.pitcher.id]))
+        response = self.client.get(ws_url("player_detail", self.team.id, self.pitcher.id))
 
         self.assertNotContains(response, "月別成績")
 
@@ -157,7 +151,7 @@ class YearlySplitViewTest(BaseCase):
     def setUp(self):
         super().setUp()
         self.player = self.roster.register_player(self.team.id, "山田", 10, "内野手", from_year=TEST_YEAR)
-        self.url = reverse("player_detail", args=[self.team.id, self.player.id])
+        self.url = ws_url("player_detail", self.team.id, self.player.id)
 
     def _play(self, *, year=2026, month=4, day=1, **line):
         play_game(
@@ -242,7 +236,7 @@ class PlayerGameMonthTabTest(BaseCase):
         self._play(month=4, day=1)
         self._play(month=4, day=2)
         self._play(month=5, day=1)
-        self.url = reverse("player_detail", args=[self.team.id, self.player.id])
+        self.url = ws_url("player_detail", self.team.id, self.player.id)
 
     def _play(self, *, month, day):
         play_game(
@@ -295,7 +289,7 @@ class TeamMonthlySplitViewTest(BaseCase):
     def setUp(self):
         super().setUp()
         self.batter = self.roster.register_player(self.team.id, "山田", 10, "内野手", from_year=TEST_YEAR)
-        self.url = reverse("player_list", args=[self.team.id])
+        self.url = ws_url("player_list", self.team.id)
 
     def test_grouped_by_month_oldest_first(self):
         play_game(self.team, self.rival, month=5, day=1)
@@ -381,13 +375,13 @@ class PlayerGamesQueryTest(BaseCase):
         play_game(self.team, self.rival, year=2026, month=6, batting={self.bench.id: BattingLine(at_bats=1)})
 
     def test_only_the_games_the_player_appeared_in_come_with_only_his_lines(self):
-        games = DjangoGameListQuery(WorldScope.real()).list_for_player(self.team.id, self.slugger.id)
+        games = DjangoGameListQuery(real_scope()).list_for_player(self.team.id, self.slugger.id)
 
         self.assertEqual([game.season.year for game in games], [2025, 2026])
         self.assertTrue(all([e.player_id for e in game.batting] == [self.slugger.id] for game in games))
 
     def test_the_profile_is_the_same_as_when_every_game_of_the_team_is_read(self):
-        full = DjangoGameRepository(WorldScope.real()).find_by_team(self.team.id)
+        full = DjangoGameRepository(real_scope()).find_by_team(self.team.id)
         profile = self.team_view.get_player_profile(self.team.id, self.slugger.id)
 
         years = domain_services.yearly_splits(full, self.slugger.id)
@@ -399,7 +393,7 @@ class PlayerGamesQueryTest(BaseCase):
 
     def test_a_read_only_game_cannot_be_saved(self):
         """選手の明細だけを持つ試合を保存すると、他の明細が消える。リポジトリは拒否する。"""
-        game = DjangoGameListQuery(WorldScope.real()).list_for_player(self.team.id, self.slugger.id)[0]
+        game = DjangoGameListQuery(real_scope()).list_for_player(self.team.id, self.slugger.id)[0]
 
         with self.assertRaises(InvalidGame):
-            DjangoGameRepository(WorldScope.real()).save(game)
+            DjangoGameRepository(real_scope()).save(game)

@@ -15,30 +15,39 @@ from myapp.domain.pennant.schedule import AdvanceTarget
 from myapp.infrastructure import orm_models
 from myapp.presentation.views import build_pennant_season_service
 
-from ..helpers import build_roster_service
+from ..helpers import (
+    build_roster_service,
+    header_pages,
+    make_editor,
+    make_league,
+    make_stadium,
+    real_scope,
+    world_scope,
+    ws_url,
+)
 from ..integration.test_pennant_advance import register_club
 from .base import PlaywrightTestCase
 
-# ペナントの画面のリンクが向いてよい、世界の外の行き先（ヘッダーの出口）
-HEADER_PAGES = ("/", "/players/", "/pennant/")
+# ペナントの画面のリンクが向いてよい、世界の外の行き先（ヘッダーの出口は helpers.header_pages）
 HEADER_PREFIXES = ("/accounts/", "/admin/")
 
 
 class PennantFlowTest(PlaywrightTestCase):
     def setUp(self):
         super().setUp()
-        league = orm_models.League.objects.create(name="Pリーグ")
-        stadium = orm_models.Stadium.objects.create(name="P球場", city="東京")
+        league = make_league(name="Pリーグ")
+        stadium = make_stadium(name="P球場", city="東京")
         self.team = orm_models.Team.objects.create(league=league, name="ホームズ", home_stadium=stadium)
         self.rival = orm_models.Team.objects.create(league=league, name="ライバルズ")
-        roster = build_roster_service()
+        roster = build_roster_service(real_scope())
         register_club(roster, self.team, "ホ")
         register_club(roster, self.rival, "ラ")
-        User.objects.create_user(username="gm", password="pass12345")
+        # 世界を作れるのはワークスペースの持ち主・編集者（W2 T4）
+        make_editor(User.objects.create_user(username="gm", password="pass12345"))
 
     def _create_world(self, name: str) -> int:
         """世界を作る画面から、元にするリーグと受け持つ球団を選んで作り、作った世界の id を返す。"""
-        self.page.goto(self.live_server_url + "/pennant/")
+        self.page.goto(self.live_server_url + ws_url("pennant_index"))
         self.page.fill('input[name="name"]', name)
         self.page.check('input[name="leagues"]')
         self.page.select_option('select[name="managed_team"]', label="ホームズ")
@@ -49,11 +58,11 @@ class PennantFlowTest(PlaywrightTestCase):
         return int(created.group(1))
 
     def _assert_links_stay_in_the_world(self, world_id: int):
-        prefix = f"/pennant/{world_id}/"
+        prefix = ws_url("pennant_world", world_id)
         hrefs = self.page.eval_on_selector_all("a", "els => els.map(e => e.getAttribute('href'))")
         self.assertGreater(len(hrefs), 0)
         for href in hrefs:
-            allowed = href.startswith((prefix, "?", "#", *HEADER_PREFIXES)) or href in HEADER_PAGES
+            allowed = href.startswith((prefix, "?", "#", *HEADER_PREFIXES)) or href in header_pages()
             self.assertTrue(allowed, f"{self.page.url} のリンク {href} が世界の外へ出ています")
 
     def test_create_advance_and_read(self):
@@ -92,7 +101,7 @@ class PennantFlowTest(PlaywrightTestCase):
         world_id = self._create_world("オフの世界")
 
         # 1シーズンの進行はサービスで済ませる（画面で143試合ぶんを押さない）。締める操作から画面で確かめる
-        build_pennant_season_service(world_id).advance(AdvanceTarget.SEASON_END)
+        build_pennant_season_service(world_scope(world_id)).advance(AdvanceTarget.SEASON_END)
         self.page.reload()
         # 公式戦の終了後は公式戦を進めない
         self.assertEqual(self.page.locator('button:has-text("1週間進める")').count(), 0)

@@ -16,7 +16,6 @@ from pathlib import Path
 
 from django.contrib.auth.models import User
 from django.test import SimpleTestCase
-from django.urls import reverse
 
 from myapp.application.dto import LineupSlot
 from myapp.application.foreign_quota import ForeignQuotaExemptions
@@ -37,19 +36,25 @@ from myapp.infrastructure.queries import (
     DjangoServiceHistoryQuery,
     DjangoSimulationContextQuery,
     DjangoTeamAnalysisQuery,
-    DjangoWorldSummaryQuery,
 )
 from myapp.infrastructure.repositories import (
     DjangoGameRepository,
     DjangoLeagueRepository,
     DjangoTeamRepository,
-    DjangoWorldRepository,
     batting_totals,
 )
 from myapp.infrastructure.scoping import StageFilter
-from myapp.presentation.views import build_world_league_view_service
+from myapp.presentation.views import build_league_view_service
 
-from ..helpers import build_scorebook, to_plate_appearances
+from ..helpers import (
+    build_scorebook,
+    make_editor,
+    to_plate_appearances,
+    world_ledger,
+    world_scope,
+    world_summary_query,
+    ws_url,
+)
 from .world_case import YEAR, WorldCase
 
 # 世界の最後の公式戦の日（`WorldCase` の試合）。同じ日に足せば世界の今日は動かない
@@ -61,7 +66,10 @@ POSTSEASON_HOME_RUNS = [20]
 _CSRF = re.compile(r'name="csrfmiddlewaretoken" value="[^"]*"')
 # 世界バーの「ポストシーズン」のリンク。ポストシーズンの試合のある世界に出る（方式「なし」の世界の過去の年の表）ので、
 # 試合を足すと出るのが正しい。公式戦の集計の比較からは外す
-_POSTSEASON_LINK = re.compile(r'<a class="segmented-item[^"]*"\s*href="/pennant/\d+/postseason/">ポストシーズン</a>')
+_POSTSEASON_LINK = re.compile(
+    r'<a class="segmented-item[^"]*"\s*href="/w/[a-z0-9]+/pennant/\d+/postseason/">'
+    r"ポストシーズン</a>"
+)
 
 
 def _without_postseason_link(page: str) -> str:
@@ -166,7 +174,7 @@ class PostseasonGamesDoNotCountTest(PostseasonCase):
             "対戦の試合（集約）": [game.id for game in repository.find_between_teams({team, rival}, YEAR)],
             # 締める処理が書く表彰（#248）も、タイトルと同じく公式戦だけから導く
             "表彰の導出": derive_awards(
-                build_world_league_view_service(self.world_id), YEAR, [self.pennant_league.id]
+                build_league_view_service(world_scope(self.world_id)), YEAR, [self.pennant_league.id]
             ),
         }
 
@@ -197,14 +205,14 @@ class PostseasonGamesDoNotCountTest(PostseasonCase):
 
         GM ホームは受け持ちの球団の期間の集計まで出るよう、オーナーとして開く。
         """
-        owner = User.objects.create_user("gm", password="x")
+        owner = make_editor(User.objects.create_user("gm", password="x"))
         orm_models.PennantWorld.objects.filter(id=self.world_id).update(
             owner_id=owner.id, managed_team_id=self.pennant_team.id
         )
         self.client.force_login(owner)
         urls = [
             *(url for url in self.world_urls() if url not in self.postseason_urls()),
-            reverse("pennant_world", args=[self.world_id]) + f"?since={YEAR}-04-01",
+            ws_url("pennant_world", self.world_id) + f"?since={YEAR}-04-01",
         ]
         self.assertGreaterEqual(len(urls), 20, "画面の一覧を拾えていません")
         before = self._pages(urls)
@@ -227,7 +235,7 @@ class PostseasonGamesDoNotCountTest(PostseasonCase):
         設定の画面は `test_pennant_postseason_settings.py` が見る。
         """
         return {
-            *(reverse(name, args=[self.world_id]) for name in ("pennant_postseason", "pennant_settings")),
+            *(ws_url(name, self.world_id) for name in ("pennant_postseason", "pennant_settings")),
             # 歴代（`history/`）と球団史（`team/<球団>/history/`）
             *(url for url in self.world_urls() if "/history/" in url),
         }
@@ -254,7 +262,7 @@ class PostseasonGamesAreStillGamesTest(PostseasonCase):
     def test_the_game_detail_opens(self):
         game = self.add_postseason_game(LAST_REGULAR_DAY)
 
-        response = self.client.get(reverse("pennant_game_detail", args=[self.world_id, game.id]))
+        response = self.client.get(ws_url("pennant_game_detail", self.world_id, game.id))
 
         self.assertEqual(response.status_code, 200)
 
@@ -337,7 +345,7 @@ class PostseasonGamesAreStillGamesTest(PostseasonCase):
         self.add_postseason_game(played_on)
 
         self.assertEqual(DjangoSimulationContextQuery(self.scope).last_played_on(), played_on)
-        self.assertEqual(DjangoWorldSummaryQuery().get(self.world_id).last_played_on, played_on)
+        self.assertEqual(world_summary_query().get(self.world_id).last_played_on, played_on)
 
     def test_recent_pitching_counts_the_postseason(self):
         """直近の先発・登板（疲労）はポストシーズンで投げた分も数える。"""
@@ -362,7 +370,7 @@ class PostseasonGamesAreStillGamesTest(PostseasonCase):
     def test_deleting_the_world_removes_the_postseason_games(self):
         game = self.add_postseason_game(LAST_REGULAR_DAY)
 
-        DjangoWorldRepository().delete(self.world_id)
+        world_ledger().delete(self.world_id)
 
         self.assertFalse(orm_models.Game.objects.filter(id=game.id).exists())
         self.assertFalse(orm_models.GameBattingLine.objects.filter(game_id=game.id).exists())

@@ -13,13 +13,12 @@ from __future__ import annotations
 
 from unittest import mock
 
-from django.urls import reverse
-
 from myapp.application.pennant_payroll_cap import cap_of
 from myapp.domain.pennant import payroll_cap as payroll_cap_module
 from myapp.infrastructure import orm_models
 from myapp.presentation.views import build_club_finance_service, build_pennant_home_service
 
+from ..helpers import world_scope, ws_url
 from .test_pennant_finance import CAPACITY, FinanceCase
 from .world_case import YEAR
 
@@ -27,7 +26,7 @@ from .world_case import YEAR
 class PayrollCapTest(FinanceCase):
     def test_the_opening_year_uses_the_expected_revenue(self):
         """開幕年は前年の収入が無いので、標準の球団の見込みから（収容人数で決まる）。"""
-        rows = build_club_finance_service(self.world_id).year_rows(self.context(), YEAR, self.teams)
+        rows = build_club_finance_service(world_scope(self.world_id)).year_rows(self.context(), YEAR, self.teams)
         expected = cap_of(None, CAPACITY)
         self.assertTrue(expected.estimated)
         for team_id, row in rows.items():
@@ -40,7 +39,7 @@ class PayrollCapTest(FinanceCase):
         self.finish_regular_season()
         self.close()
 
-        service = build_club_finance_service(self.world_id)
+        service = build_club_finance_service(world_scope(self.world_id))
         closed = service.year_rows(self.context(), YEAR, self.teams)
         following = service.year_rows(self.context(), YEAR + 1, self.teams)
         for team_id in self.teams:
@@ -63,7 +62,7 @@ class PayrollCapTest(FinanceCase):
         self.close()
         orm_models.PennantClubPopularity.objects.filter(team__league__world_id=self.world_id, year=YEAR).delete()
 
-        rows = build_club_finance_service(self.world_id).year_rows(self.context(), YEAR + 1, self.teams)
+        rows = build_club_finance_service(world_scope(self.world_id)).year_rows(self.context(), YEAR + 1, self.teams)
         figures = rows[self.teams[0]].figures
         assert figures is not None
         self.assertEqual(figures.payroll_cap.amount, cap_of(None, CAPACITY).yen)
@@ -73,7 +72,9 @@ class PayrollCapTest(FinanceCase):
         """上限を低くすると、超えた分が補填の1行目になり、補填後の収支に上乗せされる。"""
         self.finish_regular_season()
         with mock.patch.object(payroll_cap_module, "PAYROLL_CAP_RATE", 0.001):
-            row = build_club_finance_service(self.world_id).year_rows(self.context(), YEAR, self.teams)[self.teams[0]]
+            row = build_club_finance_service(world_scope(self.world_id)).year_rows(self.context(), YEAR, self.teams)[
+                self.teams[0]
+            ]
             content = self.client.get(self.url()).content.decode()
         f = row.figures
         assert f is not None
@@ -89,20 +90,22 @@ class PayrollCapTest(FinanceCase):
 
 class PayrollCardTest(FinanceCase):
     def test_the_home_card_shows_the_cap_and_the_room(self):
-        home = build_pennant_home_service(self.world_id).get_home(self.context(), include_advance=False)
+        home = build_pennant_home_service(world_scope(self.world_id)).get_home(self.context(), include_advance=False)
         payroll = home.payroll
         assert payroll is not None
         cap = cap_of(None, CAPACITY)
         self.assertEqual((payroll.cap.amount, payroll.cap_estimated), (cap.yen, True))
         self.assertEqual(payroll.room.amount, max(0, cap.yen - payroll.total.amount))
-        content = self.client.get(reverse("pennant_world", args=[self.world_id])).content.decode()
+        content = self.client.get(ws_url("pennant_world", self.world_id)).content.decode()
         self.assertIn("年俸の上限（見込み）", content)
         self.assertIn(f"残り {payroll.room.label}", content)
 
     def test_the_home_card_shows_the_overrun(self):
         with mock.patch.object(payroll_cap_module, "PAYROLL_CAP_RATE", 0.001):
-            home = build_pennant_home_service(self.world_id).get_home(self.context(), include_advance=False)
-            content = self.client.get(reverse("pennant_world", args=[self.world_id])).content.decode()
+            home = build_pennant_home_service(world_scope(self.world_id)).get_home(
+                self.context(), include_advance=False
+            )
+            content = self.client.get(ws_url("pennant_world", self.world_id)).content.decode()
         payroll = home.payroll
         assert payroll is not None
         self.assertEqual(payroll.overrun.amount, payroll.total.amount - payroll.cap.amount)

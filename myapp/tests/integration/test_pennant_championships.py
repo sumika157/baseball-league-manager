@@ -12,19 +12,16 @@ from unittest import mock
 
 from django.db import connection
 from django.test.utils import CaptureQueriesContext
-from django.urls import reverse
 
 from myapp.domain.exceptions import AlreadyClosed, InvalidChampionship, InvalidPostseason, InvalidWorld
 from myapp.domain.pennant.championship import Championship
 from myapp.domain.pennant.postseason import OutcomeKind, PostseasonFormat, PostseasonStatus, champion_title
 from myapp.domain.pennant.schedule import AdvanceTarget
-from myapp.domain.pennant.world import WorldScope
 from myapp.infrastructure import orm_models
 from myapp.infrastructure.queries import DjangoChampionshipQuery
 from myapp.infrastructure.repositories import (
     DjangoChampionshipRepository,
     DjangoFixtureRepository,
-    DjangoWorldRepository,
 )
 from myapp.presentation.views import (
     build_pennant_history_service,
@@ -35,6 +32,7 @@ from myapp.presentation.views import (
     build_pennant_world_view,
 )
 
+from ..helpers import real_scope, world_ledger, world_scope, ws_url
 from .world_case import YEAR, PostseasonWorldCase
 
 
@@ -43,13 +41,15 @@ class ChampionshipCase(PostseasonWorldCase):
 
     @staticmethod
     def context(world_id):
-        return build_pennant_world_view().get_context(world_id)
+        return build_pennant_world_view(real_scope().workspace_id).get_context(world_id)
 
     def history(self, world_id):
-        return build_pennant_history_service(world_id).get_world_history(self.context(world_id), league_id=None)
+        return build_pennant_history_service(world_scope(world_id)).get_world_history(
+            self.context(world_id), league_id=None
+        )
 
     def club(self, world_id, team_id):
-        return build_pennant_history_service(world_id).get_club_history(self.context(world_id), team_id)
+        return build_pennant_history_service(world_scope(world_id)).get_club_history(self.context(world_id), team_id)
 
     @staticmethod
     def recorded(world_id):
@@ -68,12 +68,12 @@ class ChampionshipCase(PostseasonWorldCase):
 
     @staticmethod
     def close(world_id):
-        build_pennant_offseason_service(world_id).close_season()
+        build_pennant_offseason_service(world_scope(world_id)).close_season()
 
     def play_next_regular_season(self, world_id):
         """締めた後の翌年の公式戦を1週間だけ進め、残りの対戦を消して「公式戦を終えた」年にする（土台と同じ）。"""
-        build_pennant_season_service(world_id).advance(AdvanceTarget.WEEK)
-        fixtures = DjangoFixtureRepository(WorldScope.pennant(world_id))
+        build_pennant_season_service(world_scope(world_id)).advance(AdvanceTarget.WEEK)
+        fixtures = DjangoFixtureRepository(world_scope(world_id))
         fixtures.remove(fixtures.find_all())
 
 
@@ -99,7 +99,7 @@ class RecordAtCloseTest(ChampionshipCase):
         self.close(self.npb_world)
 
         with self.assertRaises(AlreadyClosed):
-            build_pennant_offseason_service(self.npb_world).close_season(expected_year=YEAR)
+            build_pennant_offseason_service(world_scope(self.npb_world)).close_season(expected_year=YEAR)
 
         self.assertEqual(len(self.recorded(self.npb_world)), 1)
 
@@ -127,10 +127,10 @@ class RepositoryTest(ChampionshipCase):
     def test_the_real_data_cannot_hold_a_champion(self):
         team = orm_models.Team.objects.filter(league__world__isnull=True).first()
         with self.assertRaises(InvalidWorld):
-            DjangoChampionshipRepository(WorldScope.real()).add(Championship(year=YEAR, team_id=team.id))
+            DjangoChampionshipRepository(real_scope()).add(Championship(year=YEAR, team_id=team.id))
 
     def test_a_team_outside_the_world_is_refused(self):
-        repository = DjangoChampionshipRepository(WorldScope.pennant(self.npb_world))
+        repository = DjangoChampionshipRepository(world_scope(self.npb_world))
         real = orm_models.Team.objects.filter(league__world__isnull=True).first().id
         for team_id in (self.teams(self.none_world)[0], real, 999999):
             with self.subTest(team_id=team_id), self.assertRaises(InvalidChampionship):
@@ -140,13 +140,13 @@ class RepositoryTest(ChampionshipCase):
     def test_a_year_is_recorded_once_per_world(self):
         """1世界1年に1つ（別の球団でも同じ年は書けない）。別の世界の同じ年は書ける。"""
         first, second = self.teams(self.npb_world)[:2]
-        repository = DjangoChampionshipRepository(WorldScope.pennant(self.npb_world))
+        repository = DjangoChampionshipRepository(world_scope(self.npb_world))
         repository.add(Championship(year=YEAR, team_id=first))
 
         with self.assertRaises(InvalidChampionship):
             repository.add(Championship(year=YEAR, team_id=second))
 
-        DjangoChampionshipRepository(WorldScope.pennant(self.none_world)).add(
+        DjangoChampionshipRepository(world_scope(self.none_world)).add(
             Championship(year=YEAR, team_id=self.teams(self.none_world)[0])
         )
         self.assertEqual(self.recorded(self.npb_world), [(YEAR, first)])
@@ -155,15 +155,15 @@ class RepositoryTest(ChampionshipCase):
         self.finish_postseason(self.npb_world)
         self.close(self.npb_world)
 
-        self.assertEqual(len(DjangoChampionshipQuery(WorldScope.pennant(self.npb_world)).list_championships()), 1)
-        self.assertEqual(DjangoChampionshipQuery(WorldScope.pennant(self.none_world)).list_championships(), [])
-        self.assertEqual(DjangoChampionshipQuery(WorldScope.real()).list_championships(), [])
+        self.assertEqual(len(DjangoChampionshipQuery(world_scope(self.npb_world)).list_championships()), 1)
+        self.assertEqual(DjangoChampionshipQuery(world_scope(self.none_world)).list_championships(), [])
+        self.assertEqual(DjangoChampionshipQuery(real_scope()).list_championships(), [])
 
     def test_deleting_the_world_deletes_its_champions(self):
         self.finish_postseason(self.npb_world)
         self.close(self.npb_world)
 
-        build_pennant_world_service().delete_world(self.npb_world)
+        build_pennant_world_service(real_scope()).delete_world(self.npb_world)
 
         self.assertFalse(orm_models.PennantChampionship.objects.exists())
 
@@ -209,7 +209,7 @@ class OpenYearTest(ChampionshipCase):
         self.assertEqual(history.postseason_title, "")
         self.assertIsNone(history.years[0].postseason)
         self.assertEqual((club.postseason_title, club.postseason_titles, club.seasons[0].postseason), ("", 0, ""))
-        content = self.client.get(reverse("pennant_history", args=[self.none_world])).content.decode()
+        content = self.client.get(ws_url("pennant_history", self.none_world)).content.decode()
         self.assertNotIn("日本一", content)
 
     def test_the_postseason_does_not_change_the_regular_part(self):
@@ -289,13 +289,13 @@ class ClosedYearTest(ChampionshipCase):
     def test_the_screens_show_the_champion(self):
         name = orm_models.Team.objects.get(id=self.champion).name
 
-        history = self.client.get(reverse("pennant_history", args=[self.npb_world])).content.decode()
-        club = self.client.get(reverse("pennant_team_history", args=[self.npb_world, self.champion])).content.decode()
+        history = self.client.get(ws_url("pennant_history", self.npb_world)).content.decode()
+        club = self.client.get(ws_url("pennant_team_history", self.npb_world, self.champion)).content.decode()
 
         self.assertIn("リーグ優勝と日本一", history)
         self.assertIn(name, history)
         self.assertIn('badge bg-primary">日本一</span>', club)
-        self.assertIn(reverse("pennant_postseason_by_year", args=[self.npb_world, YEAR]), club)
+        self.assertIn(ws_url("pennant_postseason_by_year", self.npb_world, YEAR), club)
 
 
 class FinaleTest(ChampionshipCase):
@@ -307,13 +307,13 @@ class FinaleTest(ChampionshipCase):
         self.close(self.npb_world)
         self.play_next_regular_season(self.npb_world)
         self.finish_postseason(self.npb_world)
-        world = DjangoWorldRepository().find_by_id(self.npb_world)
-        last = build_pennant_postseason_service(self.npb_world)._brackets.bracket(world, YEAR + 1)
+        world = world_ledger().find_by_id(self.npb_world)
+        last = build_pennant_postseason_service(world_scope(self.npb_world))._brackets.bracket(world, YEAR + 1)
         self.assertIs(last.status, PostseasonStatus.FINISHED)
         orm_models.PennantWorld.objects.filter(id=self.npb_world).update(managed_team_id=champion)
 
         with mock.patch("myapp.application.pennant_view.is_final_season", return_value=True):
-            response = self.client.get(reverse("pennant_world", args=[self.npb_world]))
+            response = self.client.get(ws_url("pennant_world", self.npb_world))
 
         finale = response.context["home"].finale
         assert finale is not None
@@ -338,10 +338,10 @@ class QueryCountTest(ChampionshipCase):
     def extra(self) -> list[int]:
         npb_team, none_team = self.teams(self.npb_world)[0], self.teams(self.none_world)[0]
         pairs = (
-            (reverse("pennant_history", args=[self.npb_world]), reverse("pennant_history", args=[self.none_world])),
+            (ws_url("pennant_history", self.npb_world), ws_url("pennant_history", self.none_world)),
             (
-                reverse("pennant_team_history", args=[self.npb_world, npb_team]),
-                reverse("pennant_team_history", args=[self.none_world, none_team]),
+                ws_url("pennant_team_history", self.npb_world, npb_team),
+                ws_url("pennant_team_history", self.none_world, none_team),
             ),
         )
         return [self.count(npb) - self.count(none) for npb, none in pairs]

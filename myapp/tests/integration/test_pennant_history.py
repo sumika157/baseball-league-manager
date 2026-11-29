@@ -14,7 +14,6 @@ from unittest import mock
 from django.db import connection
 from django.test import SimpleTestCase
 from django.test.utils import CaptureQueriesContext
-from django.urls import reverse
 
 from myapp.application.dto import LeagueOption, LeagueStandings, StandingRow
 from myapp.application.pennant_history import _selected_league
@@ -23,43 +22,44 @@ from myapp.domain.exceptions import TeamNotFound
 from myapp.domain.pennant.schedule import AdvanceTarget
 from myapp.infrastructure import orm_models
 from myapp.presentation.views import (
+    build_league_view_service,
     build_pennant_history_service,
     build_pennant_home_service,
     build_pennant_offseason_service,
     build_pennant_season_service,
     build_pennant_world_view,
-    build_world_league_view_service,
 )
 
+from ..helpers import real_scope, world_scope, ws_url
 from .test_pennant_advance import YEAR
 from .test_pennant_home import HomeCase
 
 
 class HistoryCase(HomeCase):
     def history_url(self, world_id=None) -> str:
-        return reverse("pennant_history", args=[self.world_a if world_id is None else world_id])
+        return ws_url("pennant_history", self.world_a if world_id is None else world_id)
 
     def club_url(self, team_id, world_id=None) -> str:
-        return reverse("pennant_team_history", args=[self.world_a if world_id is None else world_id, team_id])
+        return ws_url("pennant_team_history", self.world_a if world_id is None else world_id, team_id)
 
     def finish_season(self) -> None:
         """日程を作り、いまのシーズンを最後まで進める（シーズン終了）。"""
         self.start_season()
-        build_pennant_season_service(self.world_a).advance(AdvanceTarget.SEASON_END)
+        build_pennant_season_service(world_scope(self.world_a)).advance(AdvanceTarget.SEASON_END)
 
     def close_and_finish(self) -> None:
         """シーズンを締めて、次のシーズンを最後まで進める。"""
-        build_pennant_offseason_service(self.world_a).close_season()
-        build_pennant_season_service(self.world_a).advance(AdvanceTarget.SEASON_END)
+        build_pennant_offseason_service(world_scope(self.world_a)).close_season()
+        build_pennant_season_service(world_scope(self.world_a)).advance(AdvanceTarget.SEASON_END)
 
     def context(self):
-        return build_pennant_world_view().get_context(self.world_a)
+        return build_pennant_world_view(real_scope().workspace_id).get_context(self.world_a)
 
     def history(self, **kwargs):
-        return build_pennant_history_service(self.world_a).get_world_history(self.context(), **kwargs)
+        return build_pennant_history_service(world_scope(self.world_a)).get_world_history(self.context(), **kwargs)
 
     def club(self, team_id):
-        return build_pennant_history_service(self.world_a).get_club_history(self.context(), team_id)
+        return build_pennant_history_service(world_scope(self.world_a)).get_club_history(self.context(), team_id)
 
 
 class FinishedSeasonTest(HistoryCase):
@@ -67,7 +67,7 @@ class FinishedSeasonTest(HistoryCase):
 
     def test_the_champion_is_the_first_place_of_the_standings_screen(self):
         self.finish_season()
-        (shown,) = build_world_league_view_service(self.world_a).get_league_standings(YEAR)
+        (shown,) = build_league_view_service(world_scope(self.world_a)).get_league_standings(YEAR)
         leader = shown.rows[0]
 
         history = self.history(league_id=None)
@@ -83,7 +83,7 @@ class FinishedSeasonTest(HistoryCase):
 
     def test_the_title_holders_are_the_first_place_of_the_titles_screen(self):
         self.finish_season()
-        view = build_world_league_view_service(self.world_a)
+        view = build_league_view_service(world_scope(self.world_a))
         league_id = self.history(league_id=None).selected_league_id
         assert league_id is not None
         titles = view.get_league_titles(league_id, YEAR)
@@ -99,7 +99,7 @@ class FinishedSeasonTest(HistoryCase):
         self.finish_season()
         league_id = self.history(league_id=None).selected_league_id
         assert league_id is not None
-        titles = build_world_league_view_service(self.world_a).get_league_titles(league_id, YEAR)
+        titles = build_league_view_service(world_scope(self.world_a)).get_league_titles(league_id, YEAR)
 
         history = self.history(league_id=None)
 
@@ -109,7 +109,7 @@ class FinishedSeasonTest(HistoryCase):
 
     def test_the_screens_show_the_champion_and_link_to_the_club_history(self):
         self.finish_season()
-        (shown,) = build_world_league_view_service(self.world_a).get_league_standings(YEAR)
+        (shown,) = build_league_view_service(world_scope(self.world_a)).get_league_standings(YEAR)
         leader = shown.rows[0]
 
         content = self.client.get(self.history_url()).content.decode()
@@ -137,7 +137,7 @@ class FinishedSeasonTest(HistoryCase):
     def test_the_year_closed_stays_after_the_season_is_closed(self):
         """締めた後の開幕前は年度が翌年に進む。締めた年は、載ったままになる。"""
         self.finish_season()
-        build_pennant_offseason_service(self.world_a).close_season()
+        build_pennant_offseason_service(world_scope(self.world_a)).close_season()
 
         years = [y.year for y in self.history(league_id=None).years]
 
@@ -158,15 +158,15 @@ class UnfinishedSeasonTest(HistoryCase):
     def test_a_season_in_progress_is_not_listed(self):
         self.start_season()
         for _ in range(3):
-            build_pennant_season_service(self.world_a).advance(AdvanceTarget.DAY)
+            build_pennant_season_service(world_scope(self.world_a)).advance(AdvanceTarget.DAY)
 
         self.assertEqual(self.history(league_id=None).years, [])
         self.assertEqual(self.club(self._home_id()).seasons, [])
 
     def test_the_season_in_progress_is_not_listed_after_a_finished_one(self):
         self.finish_season()
-        build_pennant_offseason_service(self.world_a).close_season()
-        build_pennant_season_service(self.world_a).advance(AdvanceTarget.DAY)
+        build_pennant_offseason_service(world_scope(self.world_a)).close_season()
+        build_pennant_season_service(world_scope(self.world_a)).advance(AdvanceTarget.DAY)
 
         self.assertEqual([y.year for y in self.history(league_id=None).years], [YEAR])
 
@@ -179,15 +179,17 @@ class ClubHistoryTest(HistoryCase):
     def test_the_seasons_match_the_standings_and_the_totals_match_the_finale(self):
         self.finish_season()
         self.close_and_finish()
-        view = build_world_league_view_service(self.world_a)
+        view = build_league_view_service(world_scope(self.world_a))
         (first,) = view.get_league_standings(YEAR)
         team_id = first.rows[0].team_id
         orm_models.PennantWorld.objects.filter(id=self.world_a).update(managed_team_id=team_id)
 
         with mock.patch("myapp.application.pennant_view.is_final_season", return_value=True):
-            context = build_pennant_world_view().get_context(self.world_a)
-            finale = build_pennant_home_service(self.world_a).get_home(context, include_advance=False).finale
-            club = build_pennant_history_service(self.world_a).get_club_history(context, team_id)
+            context = build_pennant_world_view(real_scope().workspace_id).get_context(self.world_a)
+            finale = (
+                build_pennant_home_service(world_scope(self.world_a)).get_home(context, include_advance=False).finale
+            )
+            club = build_pennant_history_service(world_scope(self.world_a)).get_club_history(context, team_id)
 
         assert finale is not None
         self.assertEqual([s.year for s in club.seasons], [YEAR, YEAR + 1])
@@ -208,7 +210,7 @@ class ClubHistoryTest(HistoryCase):
 
     def test_the_titles_are_only_the_players_of_the_club(self):
         self.finish_season()
-        view = build_world_league_view_service(self.world_a)
+        view = build_league_view_service(world_scope(self.world_a))
         league_id = self.history(league_id=None).selected_league_id
         assert league_id is not None
         titles = view.get_league_titles(league_id, YEAR)
@@ -229,7 +231,7 @@ class ClubHistoryTest(HistoryCase):
     def test_a_retired_player_keeps_the_title_of_the_year_he_played(self):
         self.finish_season()
         self.close_and_finish()
-        view = build_world_league_view_service(self.world_a)
+        view = build_league_view_service(world_scope(self.world_a))
         league_id = self.history(league_id=None).selected_league_id
         assert league_id is not None
         shown = view.get_league_titles(league_id, YEAR)
@@ -256,18 +258,22 @@ class ClubHistoryTest(HistoryCase):
 
     def test_the_club_screen_is_open_to_anyone_and_offers_no_write_link(self):
         self.finish_season()
-        (shown,) = build_world_league_view_service(self.world_a).get_league_standings(YEAR)
+        (shown,) = build_league_view_service(world_scope(self.world_a)).get_league_standings(YEAR)
 
         for url in (self.history_url(), self.club_url(shown.rows[0].team_id)):
             with self.subTest(url=url):
                 response = self.client.get(url)
                 self.assertEqual(response.status_code, 200)
                 self.assertNotIn('method="post"', response.content.decode().lower())
+                # 未ログインの POST はビューの手前でログインへ。405 はログインした人で確かめる
+                self.assertEqual(self.client.post(url).status_code, 302)
+                self.client.force_login(self.other)
                 self.assertEqual(self.client.post(url).status_code, 405)
+                self.client.logout()
 
     def test_the_club_screen_shows_the_champion_mark_the_totals_and_the_standings_link(self):
         self.finish_season()
-        (shown,) = build_world_league_view_service(self.world_a).get_league_standings(YEAR)
+        (shown,) = build_league_view_service(world_scope(self.world_a)).get_league_standings(YEAR)
         leader, runner_up = shown.rows[:2]
 
         champion = self.client.get(self.club_url(leader.team_id)).content.decode()
@@ -275,7 +281,7 @@ class ClubHistoryTest(HistoryCase):
 
         self.assertIn("優勝", champion)
         self.assertIn("1回", champion)
-        self.assertIn(reverse("pennant_standings_by_year", args=[self.world_a, YEAR]), champion)
+        self.assertIn(ws_url("pennant_standings_by_year", self.world_a, YEAR), champion)
         self.assertIn("0回", second)
         self.assertNotIn('badge bg-primary">優勝', second)
 
@@ -291,8 +297,8 @@ class LinksTest(HistoryCase):
         team = orm_models.Team.objects.filter(league__world_id=self.world_a).first()
         real = orm_models.Team.objects.filter(league__world_id__isnull=True).first()
 
-        world_page = self.client.get(reverse("pennant_player_list", args=[self.world_a, team.id])).content.decode()
-        real_page = self.client.get(reverse("player_list", args=[real.id])).content.decode()
+        world_page = self.client.get(ws_url("pennant_player_list", self.world_a, team.id)).content.decode()
+        real_page = self.client.get(ws_url("player_list", real.id)).content.decode()
 
         self.assertIn(self.club_url(team.id), world_page)
         self.assertNotIn("球団史", real_page)
@@ -300,12 +306,12 @@ class LinksTest(HistoryCase):
 
     def test_the_end_card_links_the_club_history_of_the_own_team(self):
         self.finish_season()
-        (shown,) = build_world_league_view_service(self.world_a).get_league_standings(YEAR)
+        (shown,) = build_league_view_service(world_scope(self.world_a)).get_league_standings(YEAR)
         team_id = shown.rows[0].team_id
         orm_models.PennantWorld.objects.filter(id=self.world_a).update(managed_team_id=team_id)
 
         with mock.patch("myapp.application.pennant_view.is_final_season", return_value=True):
-            content = self.client.get(reverse("pennant_world", args=[self.world_a])).content.decode()
+            content = self.client.get(ws_url("pennant_world", self.world_a)).content.decode()
 
         self.assertIn("世界の終了", content)
         self.assertIn(f'href="{self.club_url(team_id)}">球団史を見る', content)
