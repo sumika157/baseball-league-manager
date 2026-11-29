@@ -1,0 +1,6 @@
+{
+  "name": "baseball-league-agents",
+  "displayName": "Baseball League Manager Agents",
+  "version": "1.0.0",
+  "description": "野球リーグ管理 Django プロジェクト用のカスタムサブエージェント（DDD 境界レビュー・新機能設計・仮想選手データ保守）。"
+}
