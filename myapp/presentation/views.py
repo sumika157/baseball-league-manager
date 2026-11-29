@@ -70,6 +70,7 @@ from ..application.pennant_midseason_review import MidseasonReview
 from ..application.pennant_offseason import PennantOffseasonService
 from ..application.pennant_offseason_inputs import OffseasonInputsReader, OffseasonPhase
 from ..application.pennant_offseason_view import OffseasonViewService
+from ..application.pennant_payroll_cap import ClubRevenueReader, PayrollCapReader
 from ..application.pennant_popularity import PopularityReader
 from ..application.pennant_postseason import PennantPostseasonService, PostseasonBracketReader
 from ..application.pennant_postseason_view import PennantPostseasonViewService
@@ -806,6 +807,8 @@ def build_pennant_season_service(scope: WorldScope) -> PennantSeasonService:
             squads=DjangoDevelopmentRosterQuery(scope),
             names=DjangoPlayerNameQuery(scope),
             context_query=DjangoSimulationContextQuery(scope),
+            salaries=_salary_reader(scope),
+            caps=_payroll_cap_reader(scope),
             atomic=transaction.atomic,
         ),
         atomic=transaction.atomic,
@@ -851,6 +854,8 @@ def build_pennant_offseason_service(scope: WorldScope) -> PennantOffseasonServic
         phase=parts.phase(),
         inputs=parts.inputs(),
         fa_exemptions=ForeignQuotaExemptions(DjangoServiceHistoryQuery(parts.scope)),
+        salaries=_salary_reader(parts.scope, contracts=parts.salary_contracts, ratings=parts.ratings),
+        caps=_payroll_cap_reader(parts.scope),
         atomic=transaction.atomic,
     )
 
@@ -929,6 +934,7 @@ class _OffseasonParts:
             playing_time=DjangoSeasonPlayingTimeQuery(self.scope),
             finishes=self.finishes,
             salaries=_salary_reader(self.scope, contracts=self.salary_contracts, ratings=self.ratings),
+            caps=_payroll_cap_reader(self.scope),
         )
 
 
@@ -1070,6 +1076,19 @@ def build_club_finance_service(scope: WorldScope) -> ClubFinanceService:
         facts=DjangoClubFinanceQuery(scope),
         games=DjangoGameListQuery(scope),
         salaries=_salary_reader(scope),
+        caps=_payroll_cap_reader(scope),
+    )
+
+
+def _payroll_cap_reader(scope: WorldScope) -> PayrollCapReader:
+    """年俸の総額の上限の読み口（収支・年俸の参照が使う。#40 K1b）。前年の収入の読み口ごと世界の範囲で作る。"""
+    return PayrollCapReader(
+        revenues=ClubRevenueReader(
+            popularities=_popularity_reader(scope),
+            ticket_prices=_ticket_price_reader(scope),
+            attendance=DjangoAttendanceQuery(scope),
+        ),
+        facts=DjangoClubFinanceQuery(scope),
     )
 
 
@@ -1097,7 +1116,7 @@ def build_pennant_payroll_view_service(scope: WorldScope) -> PennantPayrollViewS
     依存は全部、渡された世界の範囲で作る。ペナントの世界の範囲だけを受け取る（実データの範囲なら InvalidWorld）。
     """
     _pennant_world_id(scope)
-    return PennantPayrollViewService(salaries=_salary_reader(scope))
+    return PennantPayrollViewService(salaries=_salary_reader(scope), caps=_payroll_cap_reader(scope))
 
 
 def build_ticket_price_service(scope: WorldScope) -> TicketPriceService:
@@ -1579,6 +1598,10 @@ def pennant_close_season(request, world_id):
         messages.warning(request, f"引退・戦力外の選手を含んでいたため、自軍の編成（{labels}）を自動に戻しました。")
     if result.without_ratings_count:
         messages.info(request, f"能力の無い選手 {result.without_ratings_count}人は、翌年の能力を作りませんでした。")
+    if result.cap_trimmed_count:
+        messages.info(
+            request, f"年俸の上限に収まらないため、外国人 {result.cap_trimmed_count}人を獲得しませんでした（全球団）。"
+        )
     return redirect(_url(request, "pennant_offseason", world_id, result.year))
 
 
@@ -2015,6 +2038,8 @@ def build_foreign_signing_service(scope: WorldScope) -> ForeignSigningService:
         development_roster=DjangoDevelopmentRosterQuery(scope),
         names=DjangoPlayerNameQuery(scope),
         fa_exemptions=ForeignQuotaExemptions(DjangoServiceHistoryQuery(scope)),
+        salaries=_salary_reader(scope),
+        caps=_payroll_cap_reader(scope),
         atomic=transaction.atomic,
     )
 
