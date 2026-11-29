@@ -54,6 +54,7 @@ jobs:
             docs/*
             *.md
             .claude/*
+            .agents/*
             infra/*
             scripts/*.ps1
             scripts/*.sh
