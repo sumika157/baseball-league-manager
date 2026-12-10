@@ -1,5 +1,5 @@
 # 直接依存
-Django==5.2.19
+Django==5.2.20
 # 本番の配信。gunicorn は Dockerfile.prod の起動コマンド、WhiteNoise は静的ファイルの配信。
 # どちらも依存パッケージは無い
 gunicorn==27.0.1
