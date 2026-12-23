@@ -99,9 +99,10 @@ $gh = "C:\Users\sumik\AppData\Local\Microsoft\WinGet\Packages\GitHub.cli_Microso
 ## 4. Issue に紐づけてブランチを切る
 
 **ブランチは `git branch` / `git worktree add -b` で作らず、`gh issue develop` で作る。** Issue に紐づいたブランチ
-（Issue の「Development」欄に載る）になり、そこから出した PR は自動で Issue とリンクする（GitHub Docs「Creating a branch for an issue」）。
-本文の `Closes #N` は、base が main でない PR（epic のタスク）では無視され、リンクもしない（GitHub Docs「Linking a pull request to an issue」）。
-ただし、Issue に紐づけたブランチから出した PR の base が main でない場合もリンクするのかは、ドキュメントに書かれておらず未検証。手順6で確かめる。
+（Issue の「Development」欄に載る）になり、そこから base を main にして出した PR は自動で Issue とリンクする（GitHub Docs「Creating a branch for an issue」）。
+base が main でない PR（epic のタスク）は、紐づけたブランチから出しても Issue にリンクしない。本文の `Closes #N` も無視される
+（GitHub Docs「Linking a pull request to an issue」。#379・#383 で、ブランチは #370・#371 の Development 欄に残ったが、PR は載らなかった）。
+epic のタスクと Issue の対応は手順6のとおり、ブランチの紐づけと本文の `Refs #N` で残す。
 
 ```powershell
 & $gh issue develop <番号> --name <ブランチ> --base <基点>   # 基点は main か epic/<機能>
@@ -163,12 +164,12 @@ id=$("$G" project item-add 2 --owner sumika157 --url https://github.com/sumika15
 
 ## 6. PR を Issue とリンクさせる
 
-**PR は必ず Issue とリンクさせる。** 手順4のブランチから出していれば自動でリンクする（epic のタスク PR では未検証。下で確かめる）。
-加えて本文の先頭に書く:
+**PR は必ず Issue とリンクさせる。** base が main の PR は、手順4のブランチから出していれば自動でリンクする。
+epic のタスク PR は GitHub の仕様でリンクしない（手順4）ので、ブランチの紐づけ（Issue の Development 欄にブランチが載る）と
+本文の `Refs #N`（Issue のタイムラインに PR への参照が載る）で対応を残す。本文の先頭に書く:
 
 - base が main の PR: `Closes #<番号>`（マージ時に Issue が自動で閉じる。epic を main へ入れる PR は `Closes #<親>`）
-- epic のタスク PR（base が `epic/…`）: `Refs #<段階の sub-issue>`。`Closes` を書いても base が main でないので Issue は閉じず、
-  キーワードだけではリンクもしない。リンクはブランチの紐づけで行う。
+- epic のタスク PR（base が `epic/…`）: `Refs #<段階の sub-issue>`。`Closes` を書いても base が main でないので、Issue は閉じずリンクもしない。
 
 **作ったら確かめる**（リンクしていなくてもエラーにならない）:
 
@@ -179,9 +180,7 @@ id=$("$G" project item-add 2 --owner sumika157 --url https://github.com/sumika15
 
 - base が main の PR は、1行目に Issue 番号が出ればよい。出なければ本文のキーワードの綴り（`Closes #N`）を見直し、
   `& $gh pr edit <PR番号> --body-file "<パス>"` で本文を直す。
-- epic のタスク PR は、2行目でブランチの紐づけを確かめたうえで、**Issue のページの「Development」欄に PR が載っているかを
-  ユーザーに見てもらう**（コマンドで確かめる方法を確立していない）。載っていなければ、Issue のページのサイドバーから
-  PR を手で紐づけてもらう。最初の epic タスク PR で結果が分かったら、このスキルの「未検証」の記述を直す。
+- epic のタスク PR は、2行目にブランチが出ればよい（1行目は空で正しい）。出なければ手順4の「既にブランチを切ってしまった場合」。
 
 - セルフレビューの「読み手」観点で、PR の差分が Issue の計画と合っているか（やらないと書いたことをやっていないか、手順の漏れ）を確かめる。
   ずれていたら手順5で Issue 側を直すか、実装を計画に合わせる。
