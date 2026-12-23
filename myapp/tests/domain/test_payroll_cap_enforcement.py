@@ -100,31 +100,32 @@ class RenewalsWithinBudgetTest(unittest.TestCase):
     def test_an_ample_budget_gives_the_same_renewals_as_without_a_cap(self):
         players = self.players()
         self.assertEqual(
-            decide_renewals(players, year=YEAR, budget=1_000 * OKU),
-            decide_renewals(players, year=YEAR, budget=None),
+            decide_renewals(players, year=YEAR, budget=1_000 * OKU, world_seed=SEED),
+            decide_renewals(players, year=YEAR, budget=None, world_seed=SEED),
         )
 
     def test_a_tight_budget_shrinks_only_the_raises(self):
         players = self.players()
-        full = decide_renewals(players, year=YEAR, budget=None)
-        none = decide_renewals(players, year=YEAR, budget=0)
-        # 予算0: 上げない（前の年俸のまま）。下げは減額制限のとおり（予算を超えても更改は通す）
-        self.assertEqual([r.salary for r in none[:2]], [p.salary for p in players[:2]])
-        self.assertEqual(none[2].salary, full[2].salary)
-        # 間の予算: 上げ幅は縮み、合計はおおむね予算（丸めの分だけずれる）
-        budget = (payroll(r.salary for r in full) + payroll(r.salary for r in none)) // 2
-        half = decide_renewals(players, year=YEAR, budget=budget)
+        full = decide_renewals(players, year=YEAR, budget=None, world_seed=SEED)
+        none = decide_renewals(players, year=YEAR, budget=0, world_seed=SEED)
+        # 予算0: 提示で上げない（前の年俸のまま）。下げは減額制限のとおり（予算を超えても更改は通す）。
+        # 予算で縮むのは提示（`offer`）で、保留の妥結（#40 K1c）はその後に決まる
+        self.assertEqual([r.offer for r in none[:2]], [p.salary for p in players[:2]])
+        self.assertEqual(none[2].offer, full[2].offer)
+        # 間の予算: 上げ幅は縮み、提示の合計はおおむね予算（丸めの分だけずれる）
+        budget = (payroll(r.offer for r in full) + payroll(r.offer for r in none)) // 2
+        half = decide_renewals(players, year=YEAR, budget=budget, world_seed=SEED)
         for before, shrunk, raised in zip(players[:2], half[:2], full[:2], strict=True):
             assert before.salary is not None
-            self.assertLessEqual(before.salary, shrunk.salary)
-            self.assertLess(shrunk.salary, raised.salary)
-        self.assertLess(abs(payroll(r.salary for r in half) - budget), 100 * MAN)
+            self.assertLessEqual(before.salary, shrunk.offer)
+            self.assertLess(shrunk.offer, raised.offer)
+        self.assertLess(abs(payroll(r.offer for r in half) - budget), 100 * MAN)
 
     def test_the_order_does_not_matter(self):
         players = self.players()
         self.assertEqual(
-            decide_renewals(players, year=YEAR, budget=25_000 * MAN),
-            decide_renewals(list(reversed(players)), year=YEAR, budget=25_000 * MAN),
+            decide_renewals(players, year=YEAR, budget=25_000 * MAN, world_seed=SEED),
+            decide_renewals(list(reversed(players)), year=YEAR, budget=25_000 * MAN, world_seed=SEED),
         )
 
 
@@ -225,7 +226,9 @@ class PlanWithinCapTest(unittest.TestCase):
         ample = [paid_club(1, foreign=0, payroll_cap=AMPLE_CAP)]
         result = self.plan(ample)
         departures = plan_departures(ample, year=YEAR, world_seed=SEED, start_year=START_YEAR)
-        self.assertEqual(result.renewals, decide_renewals(departures.survivors, year=YEAR, budget=None))
+        self.assertEqual(
+            result.renewals, decide_renewals(departures.survivors, year=YEAR, budget=None, world_seed=SEED)
+        )
         self.assertEqual(result.cap_trimmed, 0)
         self.assertTrue(result.signings)
 
@@ -235,7 +238,7 @@ class PlanWithinCapTest(unittest.TestCase):
         result = self.plan(low)
         self.assertEqual(result.signings, ())
         self.assertGreater(result.cap_trimmed, 0)
-        self.assertTrue(all(renewal.change <= 0 for renewal in result.renewals))
+        self.assertTrue(all(renewal.offer <= renewal.previous for renewal in result.renewals))
         departures = plan_departures(low, year=YEAR, world_seed=SEED, start_year=START_YEAR)
         slots, _ = draft.newcomer_plan(departures.draft_teams[0])
         japanese = [d for d in result.draftees if not d.is_development]
@@ -244,7 +247,7 @@ class PlanWithinCapTest(unittest.TestCase):
     def test_renew_within_caps_puts_the_payroll_and_the_cap_on_the_teams(self):
         clubs = [paid_club(1, foreign=0, payroll_cap=cap(30)), paid_club(2, foreign=2, payroll_cap=AMPLE_CAP)]
         departures = plan_departures(clubs, year=YEAR, world_seed=SEED, start_year=START_YEAR)
-        renewals, teams = renew_within_caps(clubs, departures, year=YEAR)
+        renewals, teams = renew_within_caps(clubs, departures, year=YEAR, world_seed=SEED)
         self.assertEqual([r.player_id for r in renewals], sorted(r.player_id for r in renewals))
         own = {p.player_id for p in clubs[0].players}
         for team_ in teams:

@@ -1490,6 +1490,8 @@ class PennantSalaryContract(models.Model):
     first_year = models.PositiveSmallIntegerField(verbose_name="最初の年")
     last_year = models.PositiveSmallIntegerField(verbose_name="最後の年")
     salary = models.PositiveBigIntegerField(verbose_name="年俸（円）")
+    # 契約更改で保留して妥結した契約か（#40 K1c。希望額と提示額は保存しない）
+    holdout = models.BooleanField(default=False, verbose_name="保留")
 
     class Meta:
         verbose_name = "ペナントの年俸の契約"

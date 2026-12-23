@@ -100,7 +100,9 @@ def popularity_basis(
     ordered = sorted(team_ids)
     current = with_initial(ordered, recorded)
     prices = resolve(manual_prices, current)
-    stars = {club.team_id: star_power(player.track_record for player in club.players) for club in clubs}
+    stars = {
+        club.team_id: star_power((player.track_record, player.attachment) for player in club.players) for club in clubs
+    }
     factors: dict[int, PopularityFactors] = {}
     for finish in finishes:
         for rank, row in enumerate(finish.standings, start=1):

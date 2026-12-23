@@ -16,7 +16,7 @@ from __future__ import annotations
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 
-from ..domain.pennant.contract import Salary
+from ..domain.pennant.contract import Salary, SalaryContract
 from ..domain.pennant.payroll_cap import payroll_overrun
 from ..domain.pennant.salary import SalaryBasis, entered_year_of, initial_salary, payroll, salary_basis
 from ..domain.repositories import RatingsRepository, SalaryContractRepository
@@ -66,7 +66,11 @@ class SalaryContractReader:
 
     def recorded(self, year: int) -> dict[int, Salary]:
         """その年を期間に含む、保存した契約の年俸だけ（選手 id → 年俸。補わない）。"""
-        return {contract.player_id: contract.salary for contract in self._contracts.find_by_year(year)}
+        return {player_id: contract.salary for player_id, contract in self.contracts(year).items()}
+
+    def contracts(self, year: int) -> dict[int, SalaryContract]:
+        """その年を期間に含む、保存した契約だけ（選手 id → 契約。保留の印を含む。補わない）。"""
+        return {contract.player_id: contract for contract in self._contracts.find_by_year(year)}
 
     def members(self, year: int, team_ids: Collection[int], *, supplement: bool) -> list[MemberSalary]:
         """球団 × `year` 年に在籍した選手と年俸。`supplement` なら行の無い選手を補う（いまの年度）。"""
@@ -186,6 +190,7 @@ class PennantPayrollViewService:
                 team_name=item.member.team_name,
                 salary=item.salary,
                 supplemented=item.supplemented,
+                holdout=item.member.holdout,
             )
             for item in self._salaries.history(player_id, through_year=world.season_year)
         )
@@ -196,9 +201,10 @@ class PennantPayrollViewService:
         更改は `year` 年と翌年の両方に契約のある選手（新人と獲得した外国人は翌年だけなので含まない）。
         翌年の契約が1つも無い年（契約を記録する前に締めた年）は None。
         """
-        after = self._salaries.recorded(year + 1)
-        if not after:
+        following = self._salaries.contracts(year + 1)
+        if not following:
             return None
+        after = {player_id: contract.salary for player_id, contract in following.items()}
         before = self._salaries.recorded(year)
         renewed = sorted(set(before) & set(after))
         own: list[RenewalRow] = []
@@ -221,6 +227,7 @@ class PennantPayrollViewService:
                             position=item.member.position,
                             before=before[player_id],
                             after=after[player_id],
+                            holdout=following[player_id].holdout,
                         )
                     )
         return RenewalSummary(
@@ -229,4 +236,5 @@ class PennantPayrollViewService:
             total_change=sum(after[pid].yen - before[pid].yen for pid in renewed),
             next_total=next_total,
             next_cap=next_cap,
+            total_holdouts=sum(1 for pid in renewed if following[pid].holdout),
         )
