@@ -129,7 +129,7 @@ docker compose exec -e COVERAGE_FILE=/tmp/coverage-main web python -m coverage r
 - `No module named 'myapp.tests...'` → 移動・分割したテストファイルへの古い import が残っている。
 - 統合テストのみ失敗し domain層は通る → `myapp/infrastructure/` か `myapp/presentation/` 側の変更を疑う。
 - E2Eのみ失敗し integration は通る → 静的ファイル・JS・テンプレートの配線を疑う（E2Eだけが実ブラウザでCSS/JSまで読む）。
-- 型注釈を足した直後に mypy の指摘が増えた → 想定どおり（注釈が無い関数は検査されていなかった）。CLAUDE.md の「型と静的検査」参照。
+- 型注釈を足した直後に mypy の指摘が増えた → 想定どおり（注釈が無い関数は検査されていなかった）。`.claude/rules/python-typing.md` 参照。
 
 ### 落ちたテストの期待値を書き換える前に
 
