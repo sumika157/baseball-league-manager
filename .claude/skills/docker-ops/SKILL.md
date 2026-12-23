@@ -35,7 +35,7 @@ wsl -e bash -c "cd /home/sumika/work/develop/my_django_project && docker compose
 | コンテナ内シェル | `docker compose exec web bash` |
 
 起動時に未適用のマイグレーションは自動で適用される。ソースはマウントされているためホットリロードが
-効き、コンテナ再起動は基本不要（`myapp/views.py changed, reloading.` のようなログが出る）。
+効き、コンテナ再起動は基本不要（`myapp/presentation/views.py changed, reloading.` のようなログが出る）。
 
 イメージの再ビルドが必要になる条件は CLAUDE.md（実行環境）にある。手順は build を Windows 側で行い、
 **起動だけ WSL 側に戻す**:
