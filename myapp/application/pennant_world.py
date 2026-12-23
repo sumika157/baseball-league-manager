@@ -361,7 +361,7 @@ class PennantWorldService:
         )
         # 全球団に架空の監督（開幕年から。乱数は世界のシードと分岐元の球団の id。名前は世界の選手と重ねない。#210 M1）
         repositories.staff.apply(
-            retirements=[],
+            departures=[],
             appointments=plan_opening_managers(
                 {team_id: source_id for source_id, team_id in forked_team_ids.items()},
                 year=world.start_year,

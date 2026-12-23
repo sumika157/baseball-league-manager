@@ -14,7 +14,21 @@ from itertools import groupby
 from operator import itemgetter
 from typing import Any
 
-from django.db.models import BooleanField, Case, Count, Exists, Max, Min, OuterRef, Q, QuerySet, Sum, Value, When
+from django.db.models import (
+    BooleanField,
+    Case,
+    Count,
+    Exists,
+    Max,
+    Min,
+    OuterRef,
+    Q,
+    QuerySet,
+    Subquery,
+    Sum,
+    Value,
+    When,
+)
 
 from ..application.dto import (
     ActivePlayerStats,
@@ -86,15 +100,15 @@ from ..domain.exceptions import (
     WorldNotFound,
 )
 from ..domain.pennant.draft_lottery import DraftLotteryRecord
+from ..domain.pennant.manager_market import RetiredCareer
 from ..domain.pennant.postseason import PostseasonFormat, PostseasonResult
 from ..domain.pennant.reinforcement import RegistrationKind
 from ..domain.pennant.retirement import PlayingTime
-from ..domain.pennant.staff import ManagerStyle, StaffRole
+from ..domain.pennant.staff import StaffDeparture, StaffRole
 from ..domain.pennant.world import WorldScope
 from ..domain.services.rankings import Title
 from ..domain.simulation.fatigue import FATIGUE_WINDOW_DAYS
 from ..domain.simulation.ratings import BatterRatings, PitcherRatings
-from ..domain.simulation.tactics import TacticLevel
 from ..domain.value_objects import (
     AcquisitionRoute,
     BattingLine,
@@ -106,6 +120,7 @@ from ..domain.value_objects import (
     FreeAgencyKind,
     GameStage,
     Handedness,
+    InningsPitched,
     JerseyNumber,
     PitchingLine,
     Position,
@@ -138,6 +153,8 @@ from .repositories import (
     profile_of,
     stadium_profile_of,
     stadium_usage,
+    staff_identity_of,
+    staff_style_of,
     team_usage,
 )
 from .scoping import (
@@ -2297,7 +2314,11 @@ class DjangoPlayerNameQuery:
 
 
 class DjangoStaffQuery:
-    """StaffQuery の Django ORM 実装（#210 M1）。範囲（`WorldScope`）を必須で受け取る。1回のクエリで読む。"""
+    """StaffQuery の Django ORM 実装（#210 M1）。範囲（`WorldScope`）を必須で受け取る。1回のクエリで読む。
+
+    元選手から就いた人（#210 M2）の名前・よみ・生年月日は選手から読む（`staff_identity_of`）。後任の出どころの
+    材料（同じ人の前の就任の球団・元選手の最後の球団）は副問い合わせで同じクエリに添える。
+    """
 
     def __init__(self, scope: WorldScope) -> None:
         self._scope = scope
@@ -2310,23 +2331,149 @@ class DjangoStaffQuery:
 
     @staticmethod
     def _rows(rows: QuerySet[orm_models.PennantStaffTenure]) -> list[StaffTenureRow]:
-        return [
-            StaffTenureRow(
-                member_id=row.member_id,
-                name=row.member.name,
-                name_kana=row.member.name_kana,
-                birth_date=row.member.birth_date,
-                style=ManagerStyle(
-                    starter_leash=TacticLevel(row.member.starter_leash),
-                    pinch_hitting=TacticLevel(row.member.pinch_hitting),
-                    base_stealing=TacticLevel(row.member.base_stealing),
-                    bunting=TacticLevel(row.member.bunting),
-                ),
-                team_id=row.team_id,
-                team_name=row.team.name,
-                role=StaffRole(row.role),
-                first_year=row.first_year,
-                last_year=row.last_year,
+        # 同じ人の、この就任より前の最後の就任の球団（前監督から就いた人の「前○○監督」）
+        previous = orm_models.PennantStaffTenure.objects.filter(
+            member_id=OuterRef("member_id"), first_year__lt=OuterRef("first_year")
+        ).order_by("-first_year")
+        # 元選手の最後に在籍した球団（「元○○」）。人は世界の選手だけを指すので、在籍も世界の中
+        last_stint = orm_models.PlayerStint.objects.filter(player_id=OuterRef("member__player_id")).order_by(
+            "-from_year", "-id"
+        )
+        annotated = rows.annotate(
+            previous_team_name=Subquery(previous.values("team__name")[:1]),
+            player_team_name=Subquery(last_stint.values("team__name")[:1]),
+        )
+        result: list[StaffTenureRow] = []
+        for row in annotated.select_related("member__player", "team").order_by("team_id", "first_year", "id"):
+            name, name_kana, birth_date = staff_identity_of(row.member)
+            result.append(
+                StaffTenureRow(
+                    member_id=row.member_id,
+                    name=name,
+                    name_kana=name_kana,
+                    birth_date=birth_date,
+                    style=staff_style_of(row.member),
+                    team_id=row.team_id,
+                    team_name=row.team.name,
+                    role=StaffRole(row.role),
+                    first_year=row.first_year,
+                    last_year=row.last_year,
+                    left_via=StaffDeparture(row.left_via) if row.left_via else None,
+                    player_id=row.member.player_id,
+                    previous_team_name=row.previous_team_name or "",
+                    player_team_name=row.player_team_name or "",
+                )
             )
-            for row in rows.select_related("member", "team").order_by("team_id", "first_year", "id")
-        ]
+        return result
+
+
+class DjangoManagerCandidateQuery:
+    """ManagerCandidateQuery の Django ORM 実装（#210 M2）。範囲（`WorldScope`）を必須で受け取る。
+
+    引退した選手（その年までに引退で在籍を閉じた・生年月日が候補の幅の中）を1本で引き、成績は打撃・投球・表彰を
+    選手ごとに GROUP BY で1本ずつ集計する。選手は副問い合わせで絞り、大きな IN を作らない（`prefetch_related` なし）。
+    """
+
+    def __init__(self, scope: WorldScope) -> None:
+        self._scope = scope
+
+    def careers(self, through_year: int, *, born_from: date, born_to: date) -> list[RetiredCareer]:
+        retired = (
+            stints_in(self._scope)
+            .filter(
+                left_via=DepartureRoute.RETIRED.value,
+                to_year__lte=through_year,
+                player__birth_date__gte=born_from,
+                player__birth_date__lte=born_to,
+            )
+            .order_by("player_id")
+        )
+        rows = list(
+            retired.values(
+                "player_id",
+                "to_year",
+                "team_id",
+                "player__name",
+                "player__name_kana",
+                "player__birth_date",
+                "player__is_foreign_player",
+            )
+        )
+        if not rows:
+            return []
+        within = retired.values("player_id")
+        regular = stage_condition("game", StageFilter.REGULAR_ONLY)
+        # 打席・安打などは成績の値オブジェクト（`BattingLine`）が出典。出場と代打の試合は明細の行数から数える
+        batting = batting_totals(self._scope, stages=StageFilter.REGULAR_ONLY, games=Q(player_id__in=within))
+        appearances = {
+            r["player_id"]: (r["games"], r["pinch"])
+            for r in orm_models.GameBattingLine.objects.filter(regular, player_id__in=within)
+            .values("player_id")
+            .annotate(
+                games=Count("id"),
+                pinch=Count("id", filter=Q(fielding_position=FieldingPosition.PINCH_HITTER.value)),
+            )
+            .order_by()
+        }
+        # 投球回は表記（5.2 = 5回2/3）ごとに集計してから InningsPitched で足す（`pitching_totals` と同じ）
+        pitching: dict[int, dict[str, int]] = {}
+        for p in (
+            orm_models.GamePitchingLine.objects.filter(regular, player_id__in=within)
+            .values("player_id", "innings_pitched")
+            .annotate(
+                lines=Count("id"),
+                starts=Count("id", filter=Q(appearance_order__lte=1)),
+                wins_sum=Sum("wins"),
+                saves_sum=Sum("saves"),
+                holds_sum=Sum("holds"),
+            )
+            .order_by()
+        ):
+            entry = pitching.setdefault(p["player_id"], dict.fromkeys(("starts", "outs", "relief", "w", "s", "h"), 0))
+            entry["starts"] += p["starts"]
+            entry["outs"] += InningsPitched.from_notation(p["innings_pitched"]).times(p["starts"]).outs
+            entry["relief"] += p["lines"] - p["starts"]
+            entry["w"] += p["wins_sum"] or 0
+            entry["s"] += p["saves_sum"] or 0
+            entry["h"] += p["holds_sum"] or 0
+        titles = dict(
+            awards_in(self._scope)
+            .filter(player_id__in=within)
+            .values("player_id")
+            .annotate(n=Count("id"))
+            .order_by()
+            .values_list("player_id", "n")
+        )
+        # 引退は選手1人に1回（最後の在籍）。念のため同じ選手は最後の在籍だけを使う
+        latest = {row["player_id"]: row for row in sorted(rows, key=lambda row: row["to_year"] or 0)}
+        careers: list[RetiredCareer] = []
+        for player_id, row in sorted(latest.items()):
+            bat = batting.get(player_id, BattingLine())
+            games_batted, pinch_hit_games = appearances.get(player_id, (0, 0))
+            pitch = pitching.get(player_id, {})
+            careers.append(
+                RetiredCareer(
+                    player_id=player_id,
+                    name=row["player__name"],
+                    name_kana=row["player__name_kana"],
+                    birth_date=row["player__birth_date"],
+                    is_foreign=row["player__is_foreign_player"],
+                    team_id=row["team_id"],
+                    retired_year=row["to_year"] or through_year,
+                    plate_appearances=bat.plate_appearances,
+                    games_batted=games_batted,
+                    pinch_hit_games=pinch_hit_games,
+                    hits=bat.hits,
+                    home_runs=bat.home_runs,
+                    stolen_bases=bat.stolen_bases,
+                    sacrifice_bunts=bat.sacrifice_bunts,
+                    starts=pitch.get("starts", 0),
+                    start_outs=pitch.get("outs", 0),
+                    relief_appearances=pitch.get("relief", 0),
+                    wins=pitch.get("w", 0),
+                    saves=pitch.get("s", 0),
+                    holds=pitch.get("h", 0),
+                    titles=titles.get(player_id, 0),
+                )
+            )
+        return careers

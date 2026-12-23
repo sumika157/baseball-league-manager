@@ -21,7 +21,7 @@ from django.test import TestCase
 
 from myapp.domain.exceptions import AlreadyClosed, InvalidStaffTenure, InvalidWorld
 from myapp.domain.pennant.schedule import AdvanceTarget
-from myapp.domain.pennant.staff import Appointment, ManagerStyle, StaffMember, StaffRole
+from myapp.domain.pennant.staff import Appointment, ManagerStyle, StaffDeparture, StaffMember, StaffRole
 from myapp.infrastructure import orm_models
 from myapp.infrastructure.repositories import DjangoFixtureRepository, DjangoStaffRepository
 from myapp.presentation.views import (
@@ -219,10 +219,12 @@ class CloseTest(StaffCase):
         serving = self.repository().find_serving(YEAR)
 
         with self.assertRaises(AlreadyClosed):
-            self.repository().apply(retirements=[serving[0].tenure.close(YEAR)], appointments=[])
+            self.repository().apply(
+                departures=[serving[0].tenure.close(YEAR, left_via=StaffDeparture.RETIRED)], appointments=[]
+            )
         with self.assertRaises(AlreadyClosed):
             self.repository().apply(
-                retirements=[],
+                departures=[],
                 appointments=[Appointment(_newcomer(), self.teams[0], StaffRole.MANAGER, YEAR)],
             )
 
@@ -232,18 +234,18 @@ class RepositoryTest(StaffCase):
         real_team = orm_models.Team.objects.filter(league_id=self.league_ids[0]).values_list("id", flat=True).first()
         with self.assertRaises(InvalidWorld):
             self.repository(real_scope()).apply(
-                retirements=[], appointments=[Appointment(_newcomer(), real_team, StaffRole.MANAGER, YEAR + 1)]
+                departures=[], appointments=[Appointment(_newcomer(), real_team, StaffRole.MANAGER, YEAR + 1)]
             )
 
     def test_clubs_of_other_worlds_and_a_second_manager_are_rejected_without_writing(self):
         real_team = orm_models.Team.objects.filter(league_id=self.league_ids[0]).values_list("id", flat=True).first()
         with self.assertRaises(InvalidStaffTenure):
             self.repository().apply(
-                retirements=[], appointments=[Appointment(_newcomer(), real_team, StaffRole.MANAGER, YEAR + 1)]
+                departures=[], appointments=[Appointment(_newcomer(), real_team, StaffRole.MANAGER, YEAR + 1)]
             )
         with self.assertRaises(InvalidStaffTenure):
             self.repository().apply(
-                retirements=[], appointments=[Appointment(_newcomer(), self.teams[0], StaffRole.MANAGER, YEAR + 1)]
+                departures=[], appointments=[Appointment(_newcomer(), self.teams[0], StaffRole.MANAGER, YEAR + 1)]
             )
         self.assertEqual(self.tenures(), [(team_id, YEAR, None) for team_id in self.teams])
         self.assertEqual(orm_models.PennantStaffMember.objects.count(), len(self.teams))
@@ -251,7 +253,7 @@ class RepositoryTest(StaffCase):
     def test_closing_and_appointing_together(self):
         (current, *_) = self.repository().find_serving(YEAR + 1)
         self.repository().apply(
-            retirements=[current.tenure.close(YEAR + 1)],
+            departures=[current.tenure.close(YEAR + 1, left_via=StaffDeparture.DISMISSED)],
             appointments=[Appointment(_newcomer(), current.tenure.team_id, StaffRole.MANAGER, YEAR + 2)],
         )
         serving = {item.tenure.team_id: item.member.name for item in self.repository().find_serving(YEAR + 2)}

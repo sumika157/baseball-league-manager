@@ -21,7 +21,7 @@ from ..domain.pennant.draft_meeting import DraftActionKind
 from ..domain.pennant.draft_order import DraftOrderRule
 from ..domain.pennant.postseason import PostseasonFormat
 from ..domain.pennant.reinforcement import RegistrationKind
-from ..domain.pennant.staff import StaffRole
+from ..domain.pennant.staff import StaffDeparture, StaffRole
 from ..domain.pennant.ticket_price import TicketPrice
 from ..domain.services.rankings import Title
 from ..domain.simulation.ratings import BatterRatings, GrowthType, PitcherRatings
@@ -71,6 +71,8 @@ REGISTRATION_KIND_CHOICES = [(item.value, item.value) for item in RegistrationKi
 # チケットの値段の段階（#208 E2）の選択肢もドメインの TicketPrice が唯一の出典
 TICKET_PRICE_CHOICES = [(item.value, item.value) for item in TicketPrice]
 STAFF_ROLE_CHOICES = [(item.value, item.value) for item in StaffRole]
+# 首脳陣が就任から退いた理由（#210 M2）の選択肢もドメインの StaffDeparture が唯一の出典
+STAFF_DEPARTURE_CHOICES = [(item.value, item.value) for item in StaffDeparture]
 # ドラフト会議の行動の種類の選択肢もドメインの DraftActionKind が唯一の出典
 DRAFT_ACTION_KIND_CHOICES = [(item.value, item.value) for item in DraftActionKind]
 # 試合で就いた守備位置。登録位置（Position）とは別の概念
@@ -1424,11 +1426,23 @@ class PennantStaffMember(models.Model):
 
     世界の列は持たない（就任 `PennantStaffTenure` の球団のリーグで世界が決まる。未雇用の候補は保存しない）。
     年齢は保持しない（生年月日から導く）。傾向の段階の出典は domain の `TacticLevel`。管理画面には出さない。
+
+    世界で引退した選手から就いた人（#210 M2）は `player` を指し、名前・よみ・生年月日は持たない（選手から読む。
+    同じ事実の出典を2つ作らない）。架空の人は `player` が空で、名前・よみ・生年月日を持つ（CHECK でどちらか一方）。
+    1人の選手から人は1人（一意）。選手は人を消してからでないと消せない（PROTECT。世界の削除は人を先に消す）。
     """
 
-    name = models.CharField(max_length=50, verbose_name="名前")
-    name_kana = models.CharField(max_length=100, verbose_name="よみがな")
-    birth_date = models.DateField(verbose_name="生年月日")
+    name = models.CharField(max_length=50, null=True, blank=True, verbose_name="名前")
+    name_kana = models.CharField(max_length=100, null=True, blank=True, verbose_name="よみがな")
+    birth_date = models.DateField(null=True, blank=True, verbose_name="生年月日")
+    player = models.OneToOneField(
+        Player,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="pennant_staff",
+        verbose_name="元の選手",
+    )
     starter_leash = models.SmallIntegerField(verbose_name=TacticAxis.STARTER_LEASH.title)
     pinch_hitting = models.SmallIntegerField(verbose_name=TacticAxis.PINCH_HITTING.title)
     base_stealing = models.SmallIntegerField(verbose_name=TacticAxis.BASE_STEALING.title)
@@ -1439,12 +1453,23 @@ class PennantStaffMember(models.Model):
         verbose_name_plural = "ペナントの首脳陣"
         ordering = ["id"]
         constraints = [
-            models.CheckConstraint(condition=_tactic_level_check(axis.value), name=f"pennant_staff_{axis.value}_range")
-            for axis in TacticAxis
+            *(
+                models.CheckConstraint(
+                    condition=_tactic_level_check(axis.value), name=f"pennant_staff_{axis.value}_range"
+                )
+                for axis in TacticAxis
+            ),
+            models.CheckConstraint(
+                condition=models.Q(
+                    player__isnull=True, name__isnull=False, name_kana__isnull=False, birth_date__isnull=False
+                )
+                | models.Q(player__isnull=False, name__isnull=True, name_kana__isnull=True, birth_date__isnull=True),
+                name="pennant_staff_identity_from_one_source",
+            ),
         ]
 
     def __str__(self) -> str:
-        return self.name
+        return self.name or f"選手 {self.player_id}"
 
 
 class PennantStaffTenure(models.Model):
@@ -1461,6 +1486,10 @@ class PennantStaffTenure(models.Model):
     role = models.CharField(max_length=10, choices=STAFF_ROLE_CHOICES, verbose_name="役割")
     first_year = models.PositiveSmallIntegerField(verbose_name="初年")
     last_year = models.PositiveSmallIntegerField(null=True, blank=True, verbose_name="最終年")
+    # 退いた理由（#210 M2）。閉じた就任にだけ付く。M1 で閉じた就任は空のまま（解任ではない。backfill しない）
+    left_via = models.CharField(
+        max_length=10, choices=STAFF_DEPARTURE_CHOICES, null=True, blank=True, verbose_name="退いた理由"
+    )
 
     class Meta:
         verbose_name = "ペナントの首脳陣の就任"
@@ -1471,6 +1500,10 @@ class PennantStaffTenure(models.Model):
             models.CheckConstraint(
                 condition=models.Q(last_year__isnull=True) | models.Q(first_year__lte=models.F("last_year")),
                 name="pennant_staff_tenure_years_ordered",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(left_via__isnull=True) | models.Q(last_year__isnull=False),
+                name="pennant_staff_tenure_reason_when_closed",
             ),
         ]
 

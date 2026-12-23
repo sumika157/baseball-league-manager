@@ -16,6 +16,7 @@ from datetime import date, datetime
 from typing import Protocol, runtime_checkable
 
 from ..domain.entities import Game
+from ..domain.pennant.manager_market import RetiredCareer
 from ..domain.pennant.postseason import PostseasonResult
 from ..domain.pennant.retirement import PlayingTime
 from ..domain.value_objects import FieldingLine, GameStage
@@ -607,4 +608,17 @@ class StaffQuery(Protocol):
 
     def changed_at(self, year: int) -> list[StaffTenureRow]:
         """`year` を締めたときに動いた就任（最終年が `year` か、初年が翌年）。球団の id・初年の順。"""
+        ...
+
+
+@runtime_checkable
+class ManagerCandidateQuery(Protocol):
+    """監督の後任の候補の材料（世界で引退した選手の経歴。#210 M2）。範囲（世界）は組み立てるときに必須で渡す。"""
+
+    def careers(self, through_year: int, *, born_from: date, born_to: date) -> list[RetiredCareer]:
+        """`through_year` 年までに引退した選手のうち、生年月日が `born_from`〜`born_to`（どちらも含む）の人の経歴。
+
+        成績は世界の中の公式戦だけ、タイトルは世界の表彰の数。選手の id の順。生年月日の幅は domain の
+        `manager_market.candidate_birth_window` が出典（候補の判定はそのあと domain が行う）。
+        """
         ...

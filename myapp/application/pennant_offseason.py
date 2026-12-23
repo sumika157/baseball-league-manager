@@ -50,7 +50,8 @@ GM が会議（`PennantDraftService`。#297 D3）を開いた年は、途中な�
 締められるかの検査（ポストシーズンが終わったか）と、書く優勝球団の両方に使う。
 翌年の球団の人気（#208 E1。年ごとの状態で、この例外ではない）も外で導き（`pennant_popularity`。最終順位・日本一・
 在籍する選手の実績から）、中で書く（行の無い球団の締める年の補った値は翌年の能力より先に、翌年の値は後に）。
-監督の交代（#210 M1。高齢の退任と架空の後任・監督のいない球団への就任。`domain/pennant/staff.py`）も外で決め、
+監督の交代（#210 M1・M2。高齢の退任・AI 球団の解任と、世界の人を優先した候補からの後任・監督のいない球団への就任。
+`domain/pennant/manager_market.py`。材料は `ManagerMarketReader`）も外で決め、
 中で翌年の能力より先に書く（退任の最終年は締める年、就任は翌年から）。
 年俸の契約（#40 K1a）も同じ形: 残る選手の契約更改（domain の `salary.decide_renewals`。引退・戦力外・育成の後、外国人の
 獲得の前）と新人・獲得した外国人の年俸は外で決め、中で書く（契約の行の無い選手の締める年の補った値は翌年の能力より先に、
@@ -109,6 +110,7 @@ from ..domain.pennant.foreign_market import (
     ensure_signable,
     offseason_key,
 )
+from ..domain.pennant.manager_market import plan_manager_changes
 from ..domain.pennant.offseason import Draftee, OffseasonPlan, plan_offseason
 from ..domain.pennant.popularity import ClubPopularity
 from ..domain.pennant.postseason import PostseasonStatus
@@ -117,7 +119,7 @@ from ..domain.pennant.release import ReleasePlan, ensure_releasable
 from ..domain.pennant.salary import rookie_reserve, rookie_salary
 from ..domain.pennant.schedule import Fixture, season_schedule
 from ..domain.pennant.season import is_season_closed
-from ..domain.pennant.staff import ManagerChanges, plan_manager_changes
+from ..domain.pennant.staff import ManagerChanges
 from ..domain.pennant.world import World
 from ..domain.repositories import (
     AwardRepository,
@@ -154,6 +156,7 @@ from .foreign_quota import ForeignQuotaExemptions
 from .league_view import LeagueViewService
 from .pennant_awards import derive_awards
 from .pennant_foreign_rows import foreign_candidate_row, held_foreign_rows
+from .pennant_manager_market import ManagerMarketReader
 from .pennant_midseason import development_row
 from .pennant_offseason_inputs import (
     OffseasonInputsReader,
@@ -210,7 +213,7 @@ class _PreparedClose:
     popularity: PopularityBasis
     # 締める年の契約の行が無く、補った選手の契約（#40 K1a。翌年の能力より先に書く）
     unrecorded_salaries: tuple[SalaryContract, ...]
-    # 監督の交代（高齢の退任と後任・監督のいない球団への就任。#210 M1。ロックの外で決めた値）
+    # 監督の交代（高齢の退任・AI 球団の解任と後任・監督のいない球団への就任。#210 M1・M2。ロックの外で決めた値）
     managers: ManagerChanges = field(default_factory=ManagerChanges)
     # 締める年の日本一（記録として書く。ロックの外で導いた勝ち上がりから `close_season` が入れる）。無い年は None
     championship: Championship | None = None
@@ -243,6 +246,7 @@ class PennantOffseasonService:
         popularities: PopularityRepository,
         ticket_prices: TicketPriceReader,
         staff: StaffRepository,
+        managers: ManagerMarketReader,
         salary_contracts: SalaryContractRepository,
         drafts: DraftRepository,
         lotteries: DraftLotteryRepository,
@@ -279,8 +283,10 @@ class PennantOffseasonService:
         self._popularities = popularities
         # 締める年のチケットの値段（翌年の人気への効き。#208 E2）
         self._ticket_prices = ticket_prices
-        # 首脳陣（締めるときに監督の退任と就任を書く。#210 M1）
+        # 首脳陣（締めるときに監督の退任・解任と就任を書く。#210 M1・M2）
         self._staff = staff
+        # 監督の人事の材料（後任の候補・AI の交代に要る過去の順位。#210 M2）
+        self._managers = managers
         # 年俸の契約（締める年の補った値と、翌年の契約を書く。#40 K1a）
         self._salary_contracts = salary_contracts
         # その年のドラフト会議の記録（GM が開いた会議。締めるときに再生して消す。#297 D3）
@@ -738,16 +744,19 @@ class PennantOffseasonService:
             clubs=inputs.clubs,
             manual_prices=self._ticket_prices.manual(year),
         )
-        serving = self._staff.find_serving(year)
+        # 監督の交代（#210 M2）: 高齢の退任・AI 球団の解任と、候補からの後任。材料は GM のタブ（M2b）と同じ読み口
+        market = self._managers.read(world, year, closing_finishes=inputs.finishes)
         managers = plan_manager_changes(
-            serving,
+            market.history,
             [_saved_id(team.id) for team in teams],
             year=year,
             world_seed=world.seed,
-            # 後任の名前は世界の選手・その年の新人・いまの監督と重ねない
-            used_names=set(inputs.used_names)
-            | {newcomer.name for newcomer in plan.newcomers}
-            | {item.member.name for item in serving},
+            managed_team_id=world.managed_team_id,
+            finishes=market.finishes,
+            careers=market.careers,
+            # 架空の候補の名前は世界の選手・首脳陣と重ねない。その年の新人とは独立に引く（混ぜると候補が
+            # 会議の前後で変わる。新人と名前がまれに重なるのは許容。#430 の事実3）
+            used_names=set(inputs.used_names) | {item.member.name for item in market.history},
         )
         return _PreparedClose(
             plan=plan,
@@ -787,9 +796,9 @@ class PennantOffseasonService:
         # 行の無い球団の締める年の人気は翌年の能力より先に書く（翌年の能力を書くと締める年が「締めた年」になり、
         # その年の値は書けない。#208 E1）
         self._popularities.add_all(prepared.popularity.unrecorded())
-        # 監督の退任（締める年で閉じる）と就任（翌年から）も、翌年の能力より先に書く
+        # 監督の退任・解任（締める年で閉じる）と就任（翌年から）も、翌年の能力より先に書く
         # （締めた年の首脳陣は書き換えない。#210 M1）
-        self._staff.apply(retirements=prepared.managers.retirements, appointments=prepared.managers.appointments)
+        self._staff.apply(departures=prepared.managers.departures, appointments=prepared.managers.appointments)
         # 行の無い選手の締める年の年俸も同じく翌年の能力より先に書く（#40 K1a）
         self._salary_contracts.add_all(prepared.unrecorded_salaries)
         retained = [change.after for change in plan.retained]
@@ -846,6 +855,7 @@ class PennantOffseasonService:
             reverted_club_count=reverted_clubs,
             fixture_count=len(prepared.schedule),
             manager_changes=prepared.managers.count,
+            manager_dismissals=prepared.managers.dismissals,
             renewal_count=len(plan.renewals),
             renewal_change=sum(renewal.change for renewal in plan.renewals),
             cap_trimmed_count=plan.cap_trimmed,

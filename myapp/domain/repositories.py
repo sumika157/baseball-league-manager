@@ -687,15 +687,23 @@ class StaffRepository(Protocol):
         """その年に就いている首脳陣（人と就任の組）。球団の id の順。1回のクエリで読む。"""
         ...
 
-    def apply(self, *, retirements: Sequence[StaffTenure], appointments: Sequence[Appointment]) -> None:
-        """就任を閉じ（`retirements` は閉じた後の就任）、新しい人を就任とともに保存する。
+    def find_history(self) -> list[StaffAssignment]:
+        """世界の首脳陣のすべての就任（人と就任の組。閉じた就任も）。球団の id・初年の順（#210 M2）。
 
-        どれかが書けなければ何も書かない。
+        元選手から就いた人の名前・よみ・生年月日は、その選手から読む。
+        """
+        ...
 
-        実データの範囲には書けない（InvalidWorld）。範囲の外の球団・閉じる就任が見つからない・不変条件を破る
-        （同じ球団の同じ役割が同じ年に2人・1人が同じ年に2職）は InvalidStaffTenure。閉じる就任の最終年・新しい就任の
-        初年が締めた年（`season.is_season_closed`）なら AlreadyClosed（締めた年の首脳陣を書き換えない。締める処理は、
-        翌年の能力を書く前に書く）。
+    def apply(self, *, departures: Sequence[StaffTenure], appointments: Sequence[Appointment]) -> None:
+        """就任を閉じ（`departures` は閉じた後の就任。退いた理由つき）、就任を保存する。
+
+        `Appointment.member.id` が None なら人も保存し（元選手なら選手を指し、名前・生年月日は写さない）、
+        あれば世界に既にいる人の再就任として就任だけを足す（#210 M2）。どれかが書けなければ何も書かない。
+
+        実データの範囲には書けない（InvalidWorld）。範囲の外の球団・範囲の外の人や選手・閉じる就任が見つからない・
+        退いた理由の無い閉じ方・同じ選手から2人目の人・不変条件を破る（同じ球団の同じ役割が同じ年に2人・1人が
+        同じ年に2職）は InvalidStaffTenure。閉じる就任の最終年・新しい就任の初年が締めた年（`season.is_season_closed`）
+        なら AlreadyClosed（締めた年の首脳陣を書き換えない。締める処理は、翌年の能力を書く前に書く）。
         """
         ...
 

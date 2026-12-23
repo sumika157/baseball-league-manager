@@ -66,6 +66,7 @@ from ..application.pennant_finance import ClubFinanceService, TicketPriceService
 from ..application.pennant_foreign_signing import ForeignSigningService
 from ..application.pennant_history import PennantHistoryService
 from ..application.pennant_home import PennantHomeService
+from ..application.pennant_manager_market import ManagerMarketReader
 from ..application.pennant_midseason import MidseasonRegistrationService
 from ..application.pennant_midseason_review import MidseasonReview
 from ..application.pennant_offseason import PennantOffseasonService
@@ -153,6 +154,7 @@ from ..infrastructure.queries import (
     DjangoGameListQuery,
     DjangoHomeStadiumQuery,
     DjangoInvitationPreviewQuery,
+    DjangoManagerCandidateQuery,
     DjangoOffseasonQuery,
     DjangoPayrollQuery,
     DjangoPennantActivityQuery,
@@ -845,7 +847,8 @@ def build_pennant_offseason_service(scope: WorldScope) -> PennantOffseasonServic
         championships=DjangoChampionshipRepository(parts.scope),
         popularities=DjangoPopularityRepository(parts.scope),
         ticket_prices=_ticket_price_reader(parts.scope),
-        staff=DjangoStaffRepository(parts.scope),
+        staff=parts.staff,
+        managers=parts.managers(),
         salary_contracts=parts.salary_contracts,
         drafts=parts.drafts,
         lotteries=DjangoDraftLotteryRepository(parts.scope),
@@ -903,6 +906,7 @@ class _OffseasonParts:
         self.awards = DjangoAwardRepository(self.scope)
         self.drafts = DjangoDraftRepository(self.scope)
         self.salary_contracts = DjangoSalaryContractRepository(self.scope)
+        self.staff = DjangoStaffRepository(self.scope)
         self.context_query = DjangoSimulationContextQuery(self.scope)
         self.titles = build_league_view_service(scope)
         self.finishes = _league_finishes(scope)
@@ -920,6 +924,12 @@ class _OffseasonParts:
             foreign_signings=self.foreign_signings,
             context_query=self.context_query,
             postseason=self.brackets,
+        )
+
+    def managers(self) -> ManagerMarketReader:
+        """監督の人事の材料の読み口（#210 M2）。締める処理と GM のタブ（M2b）が同じ組み立てで共有する。"""
+        return ManagerMarketReader(
+            staff=self.staff, candidates=DjangoManagerCandidateQuery(self.scope), finishes=self.finishes
         )
 
     def inputs(self) -> OffseasonInputsReader:
@@ -1599,7 +1609,7 @@ def pennant_close_season(request, world_id):
         f"新外国人 {result.signed_foreign_count}人・新人 {result.draftee_count}人"
         f"（うち育成 {result.development_draftee_count}人）・契約更改 {result.renewal_count}人"
         f"（うち保留 {result.holdout_count}人・自軍 {result.own_holdout_count}人）・"
-        f"新監督 {result.manager_changes}人）。",
+        f"新監督 {result.manager_changes}人（うち解任の後任 {result.manager_dismissals}人））。",
     )
     if result.reverted_sections:
         labels = "・".join(section.value for section in result.reverted_sections)

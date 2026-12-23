@@ -41,6 +41,7 @@ from myapp.domain.pennant.draft import Draftee, DraftRoute, DraftTeam
 from myapp.domain.pennant.draft_meeting import DraftContext
 from myapp.domain.pennant.draft_order import DraftOrderRule, DraftStandings
 from myapp.domain.pennant.finance import OKU, ClubFinance, FinanceInputs, club_finance
+from myapp.domain.pennant.finish_class import ClubFinish, club_finishes
 from myapp.domain.pennant.foreign_market import (
     ForeignSigning,
     MidseasonForeignClub,
@@ -52,6 +53,7 @@ from myapp.domain.pennant.foreign_market import (
 )
 from myapp.domain.pennant.fork import with_birth_date
 from myapp.domain.pennant.initial_ratings import age_at_season_start
+from myapp.domain.pennant.manager_market import CandidateOrigin, RetiredCareer, plan_manager_changes
 from myapp.domain.pennant.offseason import (
     Departures,
     OffseasonClub,
@@ -82,11 +84,12 @@ from myapp.domain.pennant.salary import (
 )
 from myapp.domain.pennant.schedule import ScheduleRules
 from myapp.domain.pennant.staff import (
+    Appointment,
+    ManagerChanges,
     StaffAssignment,
+    StaffDeparture,
     StaffMember,
     StaffRole,
-    StaffTenure,
-    plan_manager_changes,
     plan_opening_managers,
     tactics_of,
 )
@@ -1029,8 +1032,8 @@ def format_payroll_cap(finance: dict[int, ClubFinance]) -> str:
     )
 
 
-def format_managers(managers: dict[int, StaffMember], year: int, changes: int | None) -> str:
-    """監督の年齢と傾向の分布（#210 M1）。`changes` は前のオフに就いた監督の数（1年目は None）。"""
+def format_managers(managers: dict[int, StaffMember], year: int, changes: ManagerChanges | None) -> str:
+    """監督の年齢と傾向の分布（#210 M1）と、前のオフの交代の理由・後任の出どころ（#210 M2。1年目は None）。"""
     ages = [member.age_in(year) for member in managers.values()]
     styles = [tactics_of(member.style) for member in managers.values()]
     axes = "  ".join(
@@ -1038,9 +1041,124 @@ def format_managers(managers: dict[int, StaffMember], year: int, changes: int | 
         + "/".join(str(sum(1 for item in styles if item.level(axis) == level)) for level in TacticLevel)
         for axis in TacticAxis
     )
-    changed = "" if changes is None else f"・前のオフに就任 {changes}人"
+    changed = ""
+    if changes is not None:
+        reasons = Counter(tenure.left_via for tenure in changes.departures)
+        origins = Counter(_origin_of(appointment.member) for appointment in changes.appointments)
+        changed = (
+            f"・前のオフに就任 {changes.count}人（退任 {reasons[StaffDeparture.RETIRED]}・"
+            f"解任 {reasons[StaffDeparture.DISMISSED]}／元選手 {origins[CandidateOrigin.PLAYER]}・"
+            f"前監督 {origins[CandidateOrigin.MANAGER]}・新任 {origins[CandidateOrigin.FICTIONAL]}）"
+        )
     head = f"監督: {len(managers)}人・平均 {fmean(ages):.1f}歳（{min(ages)}〜{max(ages)}）{changed}"
     return f"{head}  傾向（−2/−1/0/+1/+2）: {axes}"
+
+
+def _origin_of(member: StaffMember) -> CandidateOrigin:
+    if member.id is not None:
+        return CandidateOrigin.MANAGER
+    return CandidateOrigin.PLAYER if member.player_id is not None else CandidateOrigin.FICTIONAL
+
+
+@dataclass
+class ManagerTally:
+    """メモリの上の首脳陣（#210 M1・M2）。就任の履歴・引退した選手の経歴・最終順位を持ち、オフごとに交代を回す。
+
+    確認用の近似: 引退した選手の経歴の代打の試合数は数えない（試合の明細が無い）。先発のアウトは先発の多い投手の
+    全投球回で、救援の登板は先発の少ない投手の投球回 ÷ 3。最終順位はドラフトの指名順と同じ勝ち数の近似。
+    タイトルは数えない。
+    """
+
+    history: list[StaffAssignment] = field(default_factory=list)
+    careers: list[RetiredCareer] = field(default_factory=list)
+    finishes: dict[int, dict[int, ClubFinish]] = field(default_factory=dict)
+    batting: dict[int, BattingLine] = field(default_factory=dict)
+    pitching: dict[int, PitchingLine] = field(default_factory=dict)
+    last_changes: ManagerChanges | None = None
+    next_member_id: int = 1
+
+    def appoint(self, appointments: Sequence[Appointment]) -> None:
+        for appointment in appointments:
+            member = appointment.member
+            if member.id is None:
+                member = replace(member, id=self.next_member_id)
+                self.next_member_id += 1
+            assert member.id is not None
+            self.history.append(StaffAssignment(member, appointment.tenure(member.id)))
+
+    def managers(self, year: int) -> dict[int, StaffMember]:
+        return {
+            item.tenure.team_id: item.member
+            for item in self.history
+            if item.tenure.role is StaffRole.MANAGER and item.tenure.covers(year)
+        }
+
+    def add_season(self, batting: dict[int, BattingLine], pitching: dict[int, PitchingLine]) -> None:
+        for player_id, line in batting.items():
+            self.batting[player_id] = self.batting.get(player_id, BattingLine()) + line
+        for player_id, pitched in pitching.items():
+            self.pitching[player_id] = self.pitching.get(player_id, PitchingLine()) + pitched
+
+    def retire(self, plan: OffseasonPlan, members: Sequence[Member]) -> None:
+        retired = set(plan.retired)
+        for m in members:
+            if m.player_id not in retired:
+                continue
+            bat = self.batting.get(m.player_id, BattingLine())
+            pitch = self.pitching.get(m.player_id, PitchingLine())
+            outs = pitch.innings.outs
+            self.careers.append(
+                RetiredCareer(
+                    player_id=m.player_id,
+                    name=m.name,
+                    name_kana=m.profile.name_kana or "センシュ",
+                    birth_date=m.profile.birth_date,
+                    is_foreign=m.profile.is_foreign_player,
+                    team_id=m.team_id,
+                    retired_year=plan.year,
+                    plate_appearances=bat.plate_appearances,
+                    hits=bat.hits,
+                    home_runs=bat.home_runs,
+                    stolen_bases=bat.stolen_bases,
+                    sacrifice_bunts=bat.sacrifice_bunts,
+                    starts=pitch.starts,
+                    start_outs=outs if pitch.starts >= 10 else 0,
+                    relief_appearances=outs // 3 if pitch.starts < 10 else 0,
+                    wins=pitch.wins,
+                    saves=pitch.saves,
+                    holds=pitch.holds,
+                )
+            )
+
+    def close(
+        self,
+        team_ids: Sequence[int],
+        standings: DraftStandings,
+        *,
+        year: int,
+        seed: int,
+        names: set[str],
+    ) -> ManagerChanges:
+        self.finishes[year] = club_finishes(year, standings.leagues)
+        changes = plan_manager_changes(
+            self.history,
+            team_ids,
+            year=year,
+            world_seed=seed,
+            managed_team_id=None,
+            finishes=self.finishes,
+            careers=self.careers,
+            used_names=set(names) | {item.member.name for item in self.history},
+        )
+        closed = {(t.member_id, t.team_id, t.first_year): t for t in changes.departures}
+        self.history = [
+            StaffAssignment(item.member, closed.get(key, item.tenure))
+            for item in self.history
+            for key in [(item.tenure.member_id, item.tenure.team_id, item.tenure.first_year)]
+        ]
+        self.appoint(changes.appointments)
+        self.last_changes = changes
+        return changes
 
 
 def run_seasons(
@@ -1069,24 +1187,23 @@ def run_seasons(
         real_titles.append(league_titles(real_batting, real_pitching, ids, ScheduleRules().games_per_team))
 
     popularity = PopularityTally(popularity={team_id: initial_popularity() for team_id in teams})
-    # 監督（#210 M1）。世界の作成と同じく全球団に架空の監督を置き、オフごとに高齢の退任と後任を回す
-    managers = {
-        appointment.team_id: appointment.member
-        for appointment in plan_opening_managers(
+    # 監督（#210 M1・M2）。世界の作成と同じく全球団に架空の監督を置き、オフごとに高齢の退任・AI の解任と、
+    # 引退した選手・前監督を優先した候補からの後任を回す（全球団 AI）
+    staff = ManagerTally()
+    staff.appoint(
+        plan_opening_managers(
             {team_id: team_id for team_id in teams}, year=year, world_seed=seed, used_names=set(names)
         )
-    }
-    manager_changes: int | None = None
-    # 球団ごとの、いまの監督の就任の初年
-    manager_since = dict.fromkeys(teams, year)
+    )
     # 選手ごとの契約更改の記録（愛着の材料。#40 K1c。アプリは契約と相場から導き直す）
     renewal_history: dict[int, list[RenewalRecord]] = {}
     for season in range(seasons):
         current = year + season
+        managers = staff.managers(current)
         say("")
         say(f"==== {current}年（{season + 1}シーズン目） ====")
         say(format_population(members, current))
-        say(format_managers(managers, current, manager_changes))
+        say(format_managers(managers, current, staff.last_changes))
         say(format_distribution(m.ratings for m in members))
         say("")
         rosters, leagues = rosters_of(members, teams)
@@ -1136,15 +1253,14 @@ def run_seasons(
             caps={team_id: cap_of(popularity.revenues.get(team_id), None) for team_id in teams},
             attachments=attachments_of(members, renewal_history, current),
         )
+        standings = draft_standings(leagues, pitching, members, year=current, start_year=year)
         plan = plan_offseason(
             clubs,
             year=current,
             world_seed=seed,
             start_year=year,
             used_names=names,
-            draft=DraftContext(
-                draft_order, draft_standings(leagues, pitching, members, year=current, start_year=year)
-            ),
+            draft=DraftContext(draft_order, standings),
         )
         elapsed = time.perf_counter() - started
         names.update(newcomer.name for newcomer in plan.newcomers)
@@ -1160,18 +1276,8 @@ def run_seasons(
         departures = plan_departures(clubs, year=current, world_seed=seed, start_year=year)
         say(format_foreign_needs(plan, departures.draft_teams))
         say(format_offseason_caps(plan, clubs, departures, current, world_seed=seed))
+        members_before = members
         members = apply_plan(members, plan)
-        serving = [
-            StaffAssignment(member, StaffTenure(index, team_id, StaffRole.MANAGER, first_year=manager_since[team_id]))
-            for index, (team_id, member) in enumerate(managers.items())
-        ]
-        changes = plan_manager_changes(
-            serving,
-            list(teams),
-            year=current,
-            world_seed=seed,
-            used_names=set(names) | {m.name for m in managers.values()},
-        )
-        managers.update({appointment.team_id: appointment.member for appointment in changes.appointments})
-        manager_since.update({appointment.team_id: appointment.first_year for appointment in changes.appointments})
-        manager_changes = changes.count
+        staff.add_season(batting, pitching)
+        staff.retire(plan, members_before)
+        staff.close(list(teams), standings, year=current, seed=seed, names=names)
