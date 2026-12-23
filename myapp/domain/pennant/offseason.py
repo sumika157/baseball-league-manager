@@ -2,7 +2,8 @@
 
     引退を決める → 球団ごとに育成の昇格の希望 → 戦力外（`release.py`。昇格の希望の分も空ける）→ 昇格の確定と
     育成契約の満了（`development.py`。#170。ここまでが `plan_departures`）→ 残る選手の契約更改（`salary.py`。
-    #40 K1a。翌年の年俸。上げ幅は球団ごとの翌年の年俸の上限 − 新人の取り置きに収める。#40 K1b）→ 外国人の獲得
+    #40 K1a。翌年の年俸。上げ幅は球団ごとの翌年の年俸の上限 − 新人の取り置きに収める。#40 K1b。提示が選手の希望に
+    届かなければ保留して中間で妥結する。#40 K1c）→ 外国人の獲得
     （年俸の上限に収まる候補だけ）
     （`foreign_market.py`。補う人数は `draft.py`、選ぶ位置は戦力の穴）→ ドラフト会議の人数の幅と候補（ここまでが
     `prepare_meeting`。会議を始めるとき（#297 D3）も同じ関数）→ ドラフト会議（`draft_meeting.py`。全球団の
@@ -405,7 +406,7 @@ def prepare_meeting(
         manual_releases=manual_releases,
         manual_development=manual_development,
     )
-    renewals, teams = renew_within_caps(clubs, departures, year=year)
+    renewals, teams = renew_within_caps(clubs, departures, year=year, world_seed=world_seed)
     names = set(used_names)
     # 外国人の獲得は会議の前（獲得した外国人の分だけ、会議で指名する日本人が減る。#169）
     market = offseason_signings(teams, year=year, world_seed=world_seed, used_names=names, manual=manual_signings)
@@ -418,13 +419,14 @@ def prepare_meeting(
 
 
 def renew_within_caps(
-    clubs: Sequence[OffseasonClub], departures: Departures, *, year: int
+    clubs: Sequence[OffseasonClub], departures: Departures, *, year: int, world_seed: int
 ) -> tuple[tuple[Renewal, ...], tuple[DraftTeam, ...]]:
     """残る選手の契約更改（選手 id の順）と、更改の後の年俸の合計と翌年の上限を入れた球団（外国人の獲得に渡す）。
 
     球団ごとに、翌年の上限 − 新人の取り置き（`salary.rookie_reserve`。新しい支配下の選手の枠 `draft.newcomer_plan` の
     人数ぶん。育成は数えない）を予算にして `salary.decide_renewals` の上げ幅を縮める。更改の後の合計は上限を超えうる
-    （下げは減額制限まで。上限で止めるのは年俸の増える獲得だけ。#394 の計画）。
+    （下げは減額制限まで。上限で止めるのは年俸の増える獲得だけ。#394 の計画）。保留の妥結（#40 K1c）で増えた分も
+    合計に入る（外国人の獲得の余裕はその分だけ減る）。
     """
     caps = {club.team_id: club.payroll_cap for club in clubs}
     team_of = {player.player_id: club.team_id for club in clubs for player in club.players}
@@ -436,7 +438,7 @@ def renew_within_caps(
     for team in departures.draft_teams:
         cap = caps[team.team_id]
         own = members.get(team.team_id, [])
-        renewed = decide_renewals(own, year=year, budget=renewal_budget(team, cap))
+        renewed = decide_renewals(own, year=year, budget=renewal_budget(team, cap), world_seed=world_seed)
         renewals.extend(renewed)
         # 年俸の無い選手は更改しない（読み口は必ず補って渡すので、ふつうはいない）
         payroll = sum(renewal.salary.yen for renewal in renewed)

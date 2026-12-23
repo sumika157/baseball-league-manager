@@ -189,7 +189,7 @@
   <div class="card mb-4" id="renewals">
     <div class="card-header">契約更改（{{ summary.year }}年 → {{ summary.next_year }}年）</div>
     <div class="card-body p-0">
-      <p class="px-3 pt-3 mb-2">世界全体で {{ renewals.total_count }}人が更改し、更改した選手の年俸の合計は {{ renewals.total_change_label }} 変わりました。</p>
+      <p class="px-3 pt-3 mb-2">世界全体で {{ renewals.total_count }}人が更改し（うち保留 {{ renewals.total_holdouts }}人）、更改した選手の年俸の合計は {{ renewals.total_change_label }} 変わりました。</p>
       {% if renewals.next_total and renewals.next_cap %}
         <p class="px-3 mb-2" data-testid="next-payroll">{{ summary.own_team_name }}の{{ summary.next_year }}年の年俸の合計 {{ renewals.next_total.label }}／上限 {{ renewals.next_cap.label }}（新人・獲得した外国人を含む。上限を超えた分は親会社が補填します）</p>
       {% endif %}
@@ -212,7 +212,7 @@
                   <td><a href="{% scoped_url 'player_detail' summary.own_team_id row.player_id %}" class="player-name">{{ row.name }}</a></td>
                   <td>{{ row.position.value }}</td>
                   <td class="text-end">{{ row.before.label }}</td>
-                  <td class="text-end">{{ row.after.label }}</td>
+                  <td class="text-end">{{ row.after.label }}{% if row.holdout %}<span class="badge bg-warning text-dark ms-1" data-testid="holdout-mark">保留</span>{% endif %}</td>
                   <td class="text-end">{{ row.change_label }}</td>
                   <td class="text-end stat-muted">{{ row.rate_label }}</td>
                 </tr>
@@ -221,7 +221,7 @@
           </table>
         </div>
       {% endif %}
-      <p class="stat-muted px-3 py-2 mb-0" style="font-size: 0.8125rem;">契約はすべて1年で、締めるときに能力と出場から決まる相場へ寄せて自動で更改します。下げ幅は野球協約の減額制限で止めます。新人と獲得した外国人は含みません。</p>
+      <p class="stat-muted px-3 py-2 mb-0" style="font-size: 0.8125rem;">契約はすべて1年で、締めるときに能力と出場から決まる相場へ寄せて自動で更改します。下げ幅は野球協約の減額制限で止めます。提示が選手の希望に届かなければ保留し、提示と希望の中間で妥結します（「保留」の印）。新人と獲得した外国人は含みません。</p>
     </div>
   </div>
   {% endwith %}

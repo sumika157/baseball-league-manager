@@ -7,7 +7,7 @@ from django.db import migrations, models
 class Migration(migrations.Migration):
 
     dependencies = [
-        ('myapp', '0078_workspace_invitation'),
+        ('myapp', '0079_salary_contract_holdout'),
     ]
 
     operations = [

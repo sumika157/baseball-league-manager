@@ -25,6 +25,7 @@ from myapp.domain.exceptions import (
     PostseasonNotFinished,
 )
 from myapp.domain.pennant import payroll_cap as payroll_cap_module
+from myapp.domain.pennant import salary as salary_module
 from myapp.domain.pennant.development import DevelopmentDecision
 from myapp.domain.pennant.draft_order import DraftOrderRule
 from myapp.domain.pennant.draft_record import DraftMeetingStatus, DraftRecord
@@ -283,6 +284,18 @@ class CloseWithTheMeetingTest(DraftServiceCase):
         )
         self.assertEqual(signed, {row.name for row in chosen})
         self.assertGreaterEqual(result.signed_foreign_count, 2)
+
+    def test_holdouts_are_decided_in_the_same_way_at_the_meeting_and_the_close(self):
+        """保留（#40 K1c）の希望額の揺らぎは世界・年・選手で決まり、愛着は締める年の入力から導くので、保留で
+        上がる年俸（外国人の獲得と人数の幅に効く）が会議を始めたときと締めるときで食い違わない
+        （`DraftChanged` にならない）。"""
+        with mock.patch.object(salary_module, "ASK_MARGIN", -0.5):
+            self.start()
+            self.auto_complete()
+
+            result = self.offseason().close_season(expected_year=YEAR)
+
+        self.assertGreater(result.holdout_count, 0)
 
     def test_leaving_the_whole_meeting_to_the_ai_drafts_the_same_rookies_as_no_meeting(self):
         savepoint = transaction.savepoint()

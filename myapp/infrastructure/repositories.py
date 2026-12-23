@@ -807,6 +807,49 @@ def batting_totals(within: LineOwners, *, stages: StageFilter, games: Q | None =
     return {r["player_id"]: BattingLine(**{f: r[f] or 0 for f in _BATTING_FIELDS}) for r in totals}  # type: ignore[literal-required]
 
 
+def plate_appearances_and_outs_by_year(
+    within: WorldScope, *, stages: StageFilter, years: Collection[int]
+) -> dict[int, dict[int, tuple[int, int]]]:
+    """年 → 選手 → (打席数, 投球のアウト数)。複数の年を打撃・投球それぞれ1回の集計で読む（#40 K1c）。
+
+    打席数は年ごとの打撃の合計の `BattingLine.plate_appearances`（`batting_totals` と同じ出典）、アウト数は
+    投球回の表記ごとに数えて `InningsPitched` で足す（換算の出典。`pitching_totals` と同じ）。投球のほかの項目は
+    集計しない（締める処理の出場機会にはアウト数だけが要る）。どちらも無い選手は含まない。
+    """
+    wanted = sorted(set(years))
+    if not wanted:
+        return {}
+    games = Q(game__year__in=wanted)
+    batting = (
+        _line_rows(orm_models.GameBattingLine, within, stages=stages, games=games)
+        .values("player_id", "game__year")
+        .annotate(**{f: Sum(f) for f in _BATTING_FIELDS})
+        .order_by()
+    )
+    appearances = {
+        (r["game__year"], r["player_id"]): BattingLine(**{f: r[f] or 0 for f in _BATTING_FIELDS}).plate_appearances  # type: ignore[literal-required]
+        for r in batting
+    }
+    pitching = (
+        _line_rows(orm_models.GamePitchingLine, within, stages=stages, games=games)
+        .values("player_id", "game__year", "innings_pitched")
+        .annotate(lines=Count("id"))
+        .order_by()
+    )
+    innings: dict[tuple[int, int], InningsPitched] = {}
+    for r in pitching:
+        key = (r["game__year"], r["player_id"])
+        # 同じ表記の行が r["lines"] 件ぶんまとまっている
+        innings[key] = innings.get(key, InningsPitched.zero()) + InningsPitched.from_notation(
+            r["innings_pitched"]
+        ).times(r["lines"])
+    result: dict[int, dict[int, tuple[int, int]]] = {year: {} for year in wanted}
+    for year, player_id in sorted(appearances.keys() | innings.keys()):
+        outs = innings.get((year, player_id))
+        result[year][player_id] = (appearances.get((year, player_id), 0), 0 if outs is None else outs.outs)
+    return result
+
+
 def game_counts(
     within: LineOwners, *, stages: StageFilter, games: Q | None = None
 ) -> tuple[dict[int, int], dict[int, int]]:
@@ -2569,6 +2612,10 @@ class DjangoAwardRepository:
         rows = awards_in(self._scope).values("player_id").annotate(count=Count("id")).order_by()
         return {row["player_id"]: row["count"] for row in rows}
 
+    def count_by_player_through(self, year: int) -> dict[int, int]:
+        rows = awards_in(self._scope).filter(year__lte=year).values("player_id").annotate(count=Count("id")).order_by()
+        return {row["player_id"]: row["count"] for row in rows}
+
     def _ensure_in_scope(self, awards: Sequence[Award]) -> None:
         """範囲の外のリーグ・球団・選手を指す表彰は書かない（球団はリーグとの組も確かめる）。"""
         league_ids = {award.league_id for award in awards}
@@ -2686,7 +2733,7 @@ class DjangoSalaryContractRepository:
             salary_contracts_in(self._scope)
             .filter(first_year__lte=year, last_year__gte=year)
             .order_by("player_id")
-            .values_list("player_id", "first_year", "last_year", "salary")
+            .values_list("player_id", "first_year", "last_year", "salary", "holdout")
         )
         return [self._to_domain(*row) for row in rows]
 
@@ -2698,7 +2745,7 @@ class DjangoSalaryContractRepository:
             salary_contracts_in(self._scope)
             .filter(player_id__in=wanted)
             .order_by("player_id", "first_year")
-            .values_list("player_id", "first_year", "last_year", "salary")
+            .values_list("player_id", "first_year", "last_year", "salary", "holdout")
         )
         return [self._to_domain(*row) for row in rows]
 
@@ -2722,7 +2769,7 @@ class DjangoSalaryContractRepository:
         saved = (
             salary_contracts_in(self._scope)
             .filter(player_id__in=player_ids, first_year__lte=max(years), last_year__gte=min(years))
-            .values_list("player_id", "first_year", "last_year", "salary")
+            .values_list("player_id", "first_year", "last_year", "salary", "holdout")
         )
         ensure_no_overlap([*(self._to_domain(*row) for row in saved), *contracts])
         orm_models.PennantSalaryContract.objects.bulk_create(
@@ -2732,6 +2779,7 @@ class DjangoSalaryContractRepository:
                     first_year=item.first_year,
                     last_year=item.last_year,
                     salary=item.salary.yen,
+                    holdout=item.holdout,
                 )
                 for item in contracts
             ],
@@ -2739,8 +2787,10 @@ class DjangoSalaryContractRepository:
         )
 
     @staticmethod
-    def _to_domain(player_id: int, first_year: int, last_year: int, salary: int) -> SalaryContract:
-        return SalaryContract(player_id=player_id, first_year=first_year, last_year=last_year, salary=Salary(salary))
+    def _to_domain(player_id: int, first_year: int, last_year: int, salary: int, holdout: bool) -> SalaryContract:
+        return SalaryContract(
+            player_id=player_id, first_year=first_year, last_year=last_year, salary=Salary(salary), holdout=holdout
+        )
 
 
 class DjangoTicketPriceRepository:

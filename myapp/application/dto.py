@@ -2338,6 +2338,9 @@ class SeasonClosed:
     renewal_change: int = 0
     # 年俸の上限（#40 K1b）で獲得しなかった外国人の人数（全球団。AI の補いたかった人数と GM の指名のうち）
     cap_trimmed_count: int = 0
+    # 契約更改で保留した選手の人数（#40 K1c。全球団と、受け持つ球団のぶん）。妥結額と希望額は出さない
+    holdout_count: int = 0
+    own_holdout_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -3766,6 +3769,8 @@ class PayrollMember:
     draft_year: int | None
     joined_year: int
     salary: int | None
+    # その年の契約が契約更改で保留して妥結したものか（#40 K1c。契約の行が無ければ False）
+    holdout: bool = False
 
 
 @dataclass(frozen=True)
@@ -3777,6 +3782,8 @@ class SalaryHistoryRow:
     salary: Salary | None
     # 契約の行が無く、補った値（いまの年度だけ）
     supplemented: bool = False
+    # その年の年俸が契約更改で保留して妥結したものか（#40 K1c。希望額と提示額は出さない）
+    holdout: bool = False
 
     @property
     def label(self) -> str:
@@ -3831,6 +3838,8 @@ class RenewalRow:
     position: Position
     before: Salary
     after: Salary
+    # 保留して妥結した更改か（#40 K1c。希望額と提示額は出さない）
+    holdout: bool = False
 
     @property
     def change(self) -> int:
@@ -3857,6 +3866,8 @@ class RenewalSummary:
     # 自軍の翌年の年俸の合計と上限（#40 K1b）。受け持つ球団が無い・翌年の契約の無い選手がいれば None
     next_total: Money | None = None
     next_cap: Money | None = None
+    # 世界全体で保留した選手の人数（#40 K1c）
+    total_holdouts: int = 0
 
     @property
     def total_change_label(self) -> str:

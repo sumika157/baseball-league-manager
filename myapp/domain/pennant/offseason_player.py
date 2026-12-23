@@ -23,6 +23,7 @@ from ..value_objects import (
     Position,
     Profile,
 )
+from .attachment import Attachment
 from .contract import Salary
 from .fork import ESTIMATED_AGE_AT_START, with_birth_date
 from .initial_ratings import age_at_season_start
@@ -162,6 +163,9 @@ class OffseasonPlayer:
     # Y の年俸（#40 K1a。契約の行が無ければ読み口が補った値）。契約更改（`salary.decide_renewals`）の前の年俸。
     # None の選手は更改しない（読み口は必ず渡す）
     salary: Salary | None = None
+    # 締める年の球団への愛着（#40 K1c。読み口が直近の更改と実績から `attachment.derive_attachment` で導いた値）。
+    # 契約更改の希望額（`salary.asking_salary`）と、人気の生え抜きのスター選手の効き（`popularity.star_power`）に使う
+    attachment: Attachment = Attachment.NEUTRAL
 
     def promoted_in(self, year: int) -> bool:
         """`year` 年に育成から支配下に上がったか（オフの昇格は翌年の年で書くので、締める年 = 昇格の年）。"""

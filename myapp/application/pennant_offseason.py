@@ -55,7 +55,8 @@ GM が会議（`PennantDraftService`。#297 D3）を開いた年は、途中な�
 中で翌年の能力より先に書く（退任の最終年は締める年、就任は翌年から）。
 年俸の契約（#40 K1a）も同じ形: 残る選手の契約更改（domain の `salary.decide_renewals`。引退・戦力外・育成の後、外国人の
 獲得の前）と新人・獲得した外国人の年俸は外で決め、中で書く（契約の行の無い選手の締める年の補った値は翌年の能力より先に、
-翌年の契約は後に）。
+翌年の契約は後に）。保留（#40 K1c）は更改と一緒に外で決まり、翌年の契約の印（`SalaryContract.holdout`）として
+中で書く。保留の材料の愛着は保存せず、直近の更改の契約から読み口（`AttachmentReader`）が導く。
 
 **前提: 世界の `Team` 集約に書くのは、世界の作成・この処理・期中の登録（`MidseasonRegistrationService`。
 #170 P3a）だけ。** 外で読んだ `Team` を中でそのまま `save()` して安全なのは、この前提による
@@ -218,6 +219,8 @@ class _PreparedClose:
     championship: Championship | None = None
     # 翌年の全球団の人気（ロックの外で材料と日本一から `close_season` が入れる。#208 E1）
     next_popularities: list[ClubPopularity] = field(default_factory=list)
+    # 受け持つ球団の、締める年の選手（締めた直後のメッセージの自軍の保留の人数。#40 K1c）
+    own_player_ids: frozenset[int] = frozenset()
 
 
 class PennantOffseasonService:
@@ -764,11 +767,18 @@ class PennantOffseasonService:
             popularity=popularity,
             managers=managers,
             unrecorded_salaries=inputs.unrecorded_salaries,
+            own_player_ids=frozenset(
+                player.player_id
+                for club in inputs.clubs
+                if club.team_id == world.managed_team_id
+                for player in club.players
+            ),
         )
 
     def _commit(self, world: World, prepared: _PreparedClose) -> SeasonClosed:
         """計算済みの変更を書く（トランザクションの中。SQL を流すだけにする）。"""
         plan, year = prepared.plan, prepared.year
+        own = prepared.own_player_ids
         rookie_ratings: list[PlayerRatings] = []
         # 指名した新人の選手 id（球団・巡・育成か → id）。抽選の記録を選手に結びつける（#298 D4）
         drafted: dict[DraftKey, int] = {}
@@ -797,7 +807,10 @@ class PennantOffseasonService:
         self._popularities.add_all(prepared.next_popularities)
         # 翌年の契約（残る選手の更改と、新人・獲得した外国人。#40 K1a）。新人の id は在籍の保存で入った
         self._salary_contracts.add_all(
-            [SalaryContract.for_year(renewal.player_id, year + 1, renewal.salary) for renewal in plan.renewals]
+            [
+                SalaryContract.for_year(renewal.player_id, year + 1, renewal.salary, holdout=renewal.holdout)
+                for renewal in plan.renewals
+            ]
             + [
                 SalaryContract.for_year(_saved_id(player.id), year + 1, salary)
                 for change in prepared.changes
@@ -846,6 +859,8 @@ class PennantOffseasonService:
             renewal_count=len(plan.renewals),
             renewal_change=sum(renewal.change for renewal in plan.renewals),
             cap_trimmed_count=plan.cap_trimmed,
+            holdout_count=sum(1 for renewal in plan.renewals if renewal.holdout),
+            own_holdout_count=sum(1 for renewal in plan.renewals if renewal.holdout and renewal.player_id in own),
         )
 
     def _apply_roster_changes(

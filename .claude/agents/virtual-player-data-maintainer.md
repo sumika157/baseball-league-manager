@@ -31,5 +31,5 @@ model: inherit
 
 ## 変更後にやること
 
-1. `docker compose exec web python manage.py test` で既存テスト（`myapp/tests/domain/test_foreign_quota.py` など）が通ることを確認する。
+1. CLAUDE.md「実行環境」のフルスイート（domain と integration を `--parallel 4` で1回、e2e を別に1回）で、既存テスト（`myapp/tests/domain/test_foreign_quota.py` など）が通ることを確認する。
 2. 生成比率・backfillの前提・完了状況など「再発する・後から分かりにくい」情報が変わった場合は、ユーザーにメモリ（virtual-player-seed-data）の更新を提案する（コード自体は Wiki（`docs/wiki/`）や git 履歴が出典なので、メモリに書くのは「読んでも分からないこと」に限る）。

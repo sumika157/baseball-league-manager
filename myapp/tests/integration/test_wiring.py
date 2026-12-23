@@ -22,6 +22,7 @@ from myapp.application.game_recording import GameRecordingService
 from myapp.application.game_view import GameViewService
 from myapp.application.league_setup import LeagueSetupService
 from myapp.application.league_view import LeagueViewService
+from myapp.application.pennant_attachment import AttachmentReader
 from myapp.application.pennant_championships import PostseasonHistoryReader
 from myapp.application.pennant_club_details import ClubDetailsService
 from myapp.application.pennant_draft import PennantDraftService
@@ -1748,3 +1749,15 @@ class SalaryWiringTest(SimpleTestCase):
         self.assertIs(
             offseason._inputs._salaries._contracts, offseason._salary_contracts, "締める処理は同じ実体で読み書き"
         )
+
+    def test_attachment_readers_are_fully_wired_in_the_given_world(self):
+        """愛着の読み口（#40 K1c）は、締める処理と会議の入力のどちらでも、依存を全部渡して世界の範囲で組み立てる。"""
+        readers = {
+            "締める（入力）": build_pennant_offseason_service(WORLD7)._inputs._attachments,
+            "会議（入力）": build_pennant_draft_service(WORLD7)._inputs._attachments,
+        }
+        for name, reader in readers.items():
+            with self.subTest(service=name):
+                BuildServiceTest()._assert_wired(reader, AttachmentReader)
+                for dependency in ("_contracts", "_ratings", "_playing_time", "_awards"):
+                    self.assertEqual(getattr(reader, dependency)._scope, WORLD7)

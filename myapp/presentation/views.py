@@ -58,6 +58,7 @@ from ..application.game_recording import GameRecordingService
 from ..application.game_view import GameViewService
 from ..application.league_setup import LeagueSetupService
 from ..application.league_view import LeagueViewService
+from ..application.pennant_attachment import AttachmentReader
 from ..application.pennant_championships import PostseasonHistoryReader
 from ..application.pennant_club_details import ClubDetailsService
 from ..application.pennant_draft import PennantDraftService
@@ -945,6 +946,12 @@ class _OffseasonParts:
             finishes=self.finishes,
             salaries=_salary_reader(self.scope, contracts=self.salary_contracts, ratings=self.ratings),
             caps=_payroll_cap_reader(self.scope),
+            attachments=AttachmentReader(
+                contracts=self.salary_contracts,
+                ratings=self.ratings,
+                playing_time=DjangoSeasonPlayingTimeQuery(self.scope),
+                awards=self.awards,
+            ),
         )
 
 
@@ -1600,7 +1607,8 @@ def pennant_close_season(request, world_id):
         f"（引退 {result.retired_count}人・戦力外 {result.released_count}人・"
         f"支配下登録（昇格） {result.promoted_count}人・育成の自由契約 {result.expired_count}人・"
         f"新外国人 {result.signed_foreign_count}人・新人 {result.draftee_count}人"
-        f"（うち育成 {result.development_draftee_count}人）・契約更改 {result.renewal_count}人・"
+        f"（うち育成 {result.development_draftee_count}人）・契約更改 {result.renewal_count}人"
+        f"（うち保留 {result.holdout_count}人・自軍 {result.own_holdout_count}人）・"
         f"新監督 {result.manager_changes}人（うち解任の後任 {result.manager_dismissals}人））。",
     )
     if result.reverted_sections:

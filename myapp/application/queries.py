@@ -318,6 +318,10 @@ class SeasonPlayingTimeQuery(Protocol):
         """その年に打席に立った・投げた選手の出場機会。どちらも無い選手は含めない。"""
         ...
 
+    def for_years(self, years: Collection[int]) -> Mapping[int, Mapping[int, PlayingTime]]:
+        """年ごとの `for_year`（年 → 選手 → 出場機会）。複数の年をまとめて読む（愛着の材料。#395）。"""
+        ...
+
 
 @runtime_checkable
 class OffseasonQuery(Protocol):

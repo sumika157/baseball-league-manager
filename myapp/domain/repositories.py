@@ -473,6 +473,10 @@ class AwardRepository(Protocol):
         """選手ごとの表彰の数（戦力外の実績の加点の材料）。表彰の無い選手は含まない。"""
         ...
 
+    def count_by_player_through(self, year: int) -> dict[int, int]:
+        """`year` 年までに締めた年の、選手ごとの表彰の数（愛着の材料の、その年の相場のタイトルの数。#40 K1c）。"""
+        ...
+
 
 @runtime_checkable
 class ChampionshipRepository(Protocol):

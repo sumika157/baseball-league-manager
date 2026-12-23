@@ -128,6 +128,33 @@ class SeasonPlayingTimeTest(WorldCase):
             if player.id not in pitcher_ids:
                 self.assertNotIn(player.id, result)
 
+    def test_several_years_read_at_once_match_each_year(self):
+        """`for_years` は年ごとの `for_year` と同じ（愛着の材料を1回で読む。#395）。試合の無い年は空。"""
+        together = self.query().for_years([YEAR, YEAR + 1])
+
+        self.assertEqual(together, {YEAR: self.query().for_year(YEAR), YEAR + 1: {}})
+        self.assertEqual(self.query().for_years([]), {})
+
+    def test_the_same_innings_in_two_games_are_added(self):
+        """同じ投球回の表記の行が2試合にあっても、まとめずに2試合ぶん足す（表記ごとに数えて掛ける）。"""
+        line = orm_models.GamePitchingLine.objects.filter(game_id=self.pennant_game_id).first()
+        game = orm_models.Game.objects.get(id=self.pennant_game_id)
+        second = orm_models.Game.objects.create(
+            year=YEAR,
+            played_on=date(YEAR, 4, 3),
+            home_team_id=game.home_team_id,
+            away_team_id=game.away_team_id,
+            home_score=0,
+            away_score=0,
+        )
+        orm_models.GamePitchingLine.objects.create(
+            game=second, player_id=line.player_id, team_id=line.team_id, innings_pitched=line.innings_pitched
+        )
+
+        result = self.query().for_years([YEAR])[YEAR]
+
+        self.assertEqual(result[line.player_id].outs, InningsPitched.from_notation(line.innings_pitched).outs * 2)
+
     def test_another_year_is_not_counted(self):
         self.assertEqual(self.query().for_year(YEAR + 1), {})
         self.assertNotEqual(self.query().for_year(YEAR), {})

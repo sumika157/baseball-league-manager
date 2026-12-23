@@ -3,13 +3,13 @@ name: issue-plan
 description: 実装に着手する前に、実装計画を GitHub Issue に書く。「〜を実装して」「〜を直して」と頼まれてブランチを切る前、または「計画を Issue にして」「Issue を立てて」と頼まれたときに使う。epic の親 Issue と段階ごとの sub-issue の作り方、Issue に紐づけたブランチの切り方（gh issue develop）、計画が変わったときの Issue の更新、PR と Issue のリンクとその確認も扱う。
 ---
 
-実装計画を GitHub Issue に残すワークフロー。規則の本体は `CLAUDE.md`「ブランチとコミット」。ここには進め方だけを書く。
+実装計画を GitHub Issue に残すワークフロー。規則の本体は `docs/rules/git-workflow.md`「ブランチとコミット」。ここには進め方だけを書く。
 
 ## 0. Issue にするか判断する
 
 - **コードを変えて PR を出す作業は、着手前に Issue を立てる。**
 - 省いてよいのは、1行で説明しきれる変更（誤字・文言修正・依存の更新など）と、ドキュメント・規則・設定だけの変更
-  （`CLAUDE.md`「手順の重さは変更の大きさで変える」の表）。迷ったら立てる。省いた PR は本文に「なぜ」を書く。
+  （`docs/rules/git-workflow.md`「手順の重さは変更の大きさで変える」の表）。迷ったら立てる。省いた PR は本文に「なぜ」を書く。
 - ユーザーが既存の Issue を指して頼んだ場合は新しく立てない。その Issue の計画を読み、足りなければ本文を補う（手順5）。
 
 ## 1. 重複を確かめる
@@ -19,7 +19,7 @@ $gh = "C:\Users\sumik\AppData\Local\Microsoft\WinGet\Packages\GitHub.cli_Microso
 & $gh issue list --state all --search "<キーワード>"
 ```
 
-`gh` は Windows 側にしか無い（`CLAUDE.md` 参照）。PowerShell ツールから叩く。PowerShell ツールは呼び出しごとに変数が消えるので、
+`gh` は Windows 側にしか無い（`docs/rules/git-workflow.md` 参照）。PowerShell ツールから叩く。PowerShell ツールは呼び出しごとに変数が消えるので、
 以下の `& $gh ...` も毎回1行目の `$gh = ...` と同じ呼び出しに入れる。同じ内容の Issue があればそれを使う。
 
 ## 2. 計画を書く
@@ -27,7 +27,7 @@ $gh = "C:\Users\sumik\AppData\Local\Microsoft\WinGet\Packages\GitHub.cli_Microso
 - 新機能・仕様変更で設計判断が要るものは、先に `feature-designer` エージェントで設計し、その結論を下の雛形に要約する。
   バグ修正・既存パターンの踏襲なら自分で書いてよい。
 - 本文は**スクラッチパッドにファイルで書く**（`--body-file` で渡す。引用符と改行で壊れない）。リポジトリ内に置かない。
-- epic（`CLAUDE.md`「段階単体では main に入れられない機能」）は**親 Issue ＋ 段階ごとの sub-issue** にする（前例: #26 と #50〜#54）。
+- epic（`docs/rules/git-workflow.md`「段階単体では main に入れられない機能」）は**親 Issue ＋ 段階ごとの sub-issue** にする（前例: #26 と #50〜#54）。
   - 親: 「なぜ・スコープ・段階の分け方」と、段階の一覧（各行に sub-issue の番号）。
   - 段階の sub-issue: その段階のなぜ・やること・完了条件。手順とテスト計画は着手時に書き足す。
   - 詳細設計と段階ごとの実測値は `docs/design/<機能>.md` に置き、Issue からはリンクする。**同じ内容を Issue と設計書の両方に書かない。**
@@ -99,9 +99,10 @@ $gh = "C:\Users\sumik\AppData\Local\Microsoft\WinGet\Packages\GitHub.cli_Microso
 ## 4. Issue に紐づけてブランチを切る
 
 **ブランチは `git branch` / `git worktree add -b` で作らず、`gh issue develop` で作る。** Issue に紐づいたブランチ
-（Issue の「Development」欄に載る）になり、そこから出した PR は自動で Issue とリンクする（GitHub Docs「Creating a branch for an issue」）。
-本文の `Closes #N` は、base が main でない PR（epic のタスク）では無視され、リンクもしない（GitHub Docs「Linking a pull request to an issue」）。
-ただし、Issue に紐づけたブランチから出した PR の base が main でない場合もリンクするのかは、ドキュメントに書かれておらず未検証。手順6で確かめる。
+（Issue の「Development」欄に載る）になり、そこから base を main にして出した PR は自動で Issue とリンクする（GitHub Docs「Creating a branch for an issue」）。
+base が main でない PR（epic のタスク）は、紐づけたブランチから出しても Issue にリンクしない。本文の `Closes #N` も無視される
+（GitHub Docs「Linking a pull request to an issue」。#379・#383 で、ブランチは #370・#371 の Development 欄に残ったが、PR は載らなかった）。
+epic のタスクと Issue の対応は手順6のとおり、ブランチの紐づけと本文の `Refs #N` で残す。
 
 ```powershell
 & $gh issue develop <番号> --name <ブランチ> --base <基点>   # 基点は main か epic/<機能>
@@ -122,7 +123,13 @@ $gh = "C:\Users\sumik\AppData\Local\Microsoft\WinGet\Packages\GitHub.cli_Microso
 
 ブランチを切ったら、その Issue を Project（[Baseball League Manager](https://github.com/users/sumika157/projects/2)）で「作業中」にする。
 epic は、統合ブランチを切ったら親 Issue を、タスクブランチを切ったら段階の sub-issue を動かす。
-未着手と完了は組み込みのワークフローが動かすが、作業中とレビュー待ちは自動では動かない（`open-pr` の手順3でレビュー待ちにする）。
+未着手と完了は組み込みのワークフローが動かすが、作業中とレビュー待ちは GitHub 側では自動で動かない（`open-pr` の手順3でレビュー待ちにする）。
+
+**作業中は、ユーザー側の PostToolUse フック `~/.claude/hooks/issue-develop-set-in-progress.sh` が動かす。**
+`gh issue develop <番号>` が成功すると、その Issue を下の手順で「作業中」にし、結果（「作業中にした」か失敗の理由）を返す。
+- 「作業中にした」と返ったら、手では何もしない。
+- 失敗が返ったとき、何も返らないとき（フックが無い環境・`gh issue develop` を使わずにブランチを切った場合）は、下の手順で手で動かす。
+- フックはリポジトリに無い（ユーザーの `~/.claude/` にある）。ID の表を直したら、フックの ID も合わせて直す。
 
 Bash から叩く（PowerShell では `--jq` の引用符が壊れる）:
 
@@ -137,11 +144,11 @@ id=$("$G" project item-add 2 --owner sumika157 --url https://github.com/sumika15
 | 状態 | 選択肢の ID | 誰が動かすか |
 | --- | --- | --- |
 | 未着手 | `92e26a15` | 組み込みワークフロー（Issue の作成時に自動で追加） |
-| 作業中 | `9247cb3f` | ここで動かす |
+| 作業中 | `9247cb3f` | フック（`gh issue develop` の後）。返ってこなければここで動かす |
 | レビュー待ち | `2d63e9ec` | `open-pr` の手順3 |
 | 完了 | `f8af4a11` | 組み込みワークフロー（Issue のクローズ時） |
 
-- **Project・フィールド・選択肢の ID の出典はこの表だけ。** 選択肢を作り直すと ID が変わるので、そのときはここを直す
+- **Project・フィールド・選択肢の ID の出典はこの表だけ。** 選択肢を作り直すと ID が変わるので、そのときはここを直す（作業中のフックの ID も）
   （`"$G" project field-list 2 --owner sumika157 --format json` で確かめられる）。
 - 載せるのは Issue だけ。PR は載せない（同じ作業のカードが2枚になる）。
 - 親 Issue を載せると、組み込みの「Auto-add sub-issues to project」が **sub-issue も自動で載せる。閉じた sub-issue も入る**
@@ -157,12 +164,12 @@ id=$("$G" project item-add 2 --owner sumika157 --url https://github.com/sumika15
 
 ## 6. PR を Issue とリンクさせる
 
-**PR は必ず Issue とリンクさせる。** 手順4のブランチから出していれば自動でリンクする（epic のタスク PR では未検証。下で確かめる）。
-加えて本文の先頭に書く:
+**PR は必ず Issue とリンクさせる。** base が main の PR は、手順4のブランチから出していれば自動でリンクする。
+epic のタスク PR は GitHub の仕様でリンクしない（手順4）ので、ブランチの紐づけ（Issue の Development 欄にブランチが載る）と
+本文の `Refs #N`（Issue のタイムラインに PR への参照が載る）で対応を残す。本文の先頭に書く:
 
 - base が main の PR: `Closes #<番号>`（マージ時に Issue が自動で閉じる。epic を main へ入れる PR は `Closes #<親>`）
-- epic のタスク PR（base が `epic/…`）: `Refs #<段階の sub-issue>`。`Closes` を書いても base が main でないので Issue は閉じず、
-  キーワードだけではリンクもしない。リンクはブランチの紐づけで行う。
+- epic のタスク PR（base が `epic/…`）: `Refs #<段階の sub-issue>`。`Closes` を書いても base が main でないので、Issue は閉じずリンクもしない。
 
 **作ったら確かめる**（リンクしていなくてもエラーにならない）:
 
@@ -173,9 +180,7 @@ id=$("$G" project item-add 2 --owner sumika157 --url https://github.com/sumika15
 
 - base が main の PR は、1行目に Issue 番号が出ればよい。出なければ本文のキーワードの綴り（`Closes #N`）を見直し、
   `& $gh pr edit <PR番号> --body-file "<パス>"` で本文を直す。
-- epic のタスク PR は、2行目でブランチの紐づけを確かめたうえで、**Issue のページの「Development」欄に PR が載っているかを
-  ユーザーに見てもらう**（コマンドで確かめる方法を確立していない）。載っていなければ、Issue のページのサイドバーから
-  PR を手で紐づけてもらう。最初の epic タスク PR で結果が分かったら、このスキルの「未検証」の記述を直す。
+- epic のタスク PR は、2行目にブランチが出ればよい（1行目は空で正しい）。出なければ手順4の「既にブランチを切ってしまった場合」。
 
 - セルフレビューの「読み手」観点で、PR の差分が Issue の計画と合っているか（やらないと書いたことをやっていないか、手順の漏れ）を確かめる。
   ずれていたら手順5で Issue 側を直すか、実装を計画に合わせる。
@@ -186,7 +191,7 @@ id=$("$G" project item-add 2 --owner sumika157 --url https://github.com/sumika15
 
 ## 7. epic の運用
 
-使う条件は `CLAUDE.md`「段階単体では main に入れられない機能は `epic/` に積む」。ここには手順と罠を書く。
+使う条件は `docs/rules/git-workflow.md`「段階単体では main に入れられない機能は `epic/` に積む」。ここには手順と罠を書く。
 
 - **命名**: 統合は `epic/` ＋ 英語の kebab-case、タスクは従来どおり `feature/` `fix/` `refactor/` `docs/`。
   **`epic/x` の下に `epic/x/task` は作れない**（git は ref を入れ子にできず

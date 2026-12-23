@@ -1,10 +1,10 @@
 ---
 name: open-pr
-description: 実装を終えたブランチを、セルフレビューを済ませてから push し、Issue とリンクした PR を作って自動マージを予約し、マージ後の確認と片付けまで行う。「PR を出して」「PR にして」と頼まれたとき、または実装が終わって CLAUDE.md の流れで PR を出す段になったときに使う。PR を作った後の Issue の更新（チェック・epic の段階の sub-issue を閉じる）も扱う。
+description: 実装を終えたブランチを、セルフレビューを済ませてから push し、Issue とリンクした PR を作って自動マージを予約し、マージ後の確認と片付けまで行う。「PR を出して」「PR にして」と頼まれたとき、または実装が終わって docs/rules/git-workflow.md の流れで PR を出す段になったときに使う。PR を作った後の Issue の更新（チェック・epic の段階の sub-issue を閉じる）も扱う。
 ---
 
 PR を出すまでの手順。**規則（セルフレビューの周数・観点・終わる条件・コミットの粒度・自動マージにしない例外）は
-`CLAUDE.md`「ブランチとコミット」が出典**で、ここには順番とコマンドだけを書く。Issue の書き方とリンクの仕組みは `issue-plan` スキル。
+`docs/rules/git-workflow.md`「ブランチとコミット」が出典**で、ここには順番とコマンドだけを書く。Issue の書き方とリンクの仕組みは `issue-plan` スキル。
 
 以下、PowerShell の例は毎回この行から始める（PowerShell ツールは呼び出しごとに変数が消える）:
 
@@ -18,7 +18,7 @@ $gh = "C:\Users\sumik\AppData\Local\Microsoft\WinGet\Packages\GitHub.cli_Microso
 - base を決める: 通常は `main`。epic のタスクなら `epic/<機能>`（間違えると前の段階の差分まで載った PR になる）。
 - 変更が1つの機能につき1コミットにまとまっている（`git log --oneline origin/<base>..HEAD`）。
 
-## 1. セルフレビュー（周数は `CLAUDE.md`「手順の重さは変更の大きさで変える」の表）
+## 1. セルフレビュー（周数の上限は `docs/rules/git-workflow.md`「手順の重さは変更の大きさで変える」の表。重要な指摘の無い周が出たらそこで終える）
 
 1周 ＝ 差分の全体（`git diff origin/<base>...HEAD`）を **正しさ・規則・読み手の3観点すべて**で読み、見つけたものを直すところまで。
 
@@ -76,8 +76,7 @@ Closes #<Issue番号>          ← base が epic なら Refs #<段階の sub-iss
 ## セルフレビュー
 
 - 1周目: （直したこと。無ければ「指摘なし」）
-- 2周目: …
-- 3周目: …
+- 2周目: …（指摘の無い周で終えたら、その周までを書く）
 - 見送り: （直さずに残した軽微な指摘と理由。無ければ行ごと消す）
 
 🤖 Generated with [Claude Code](https://claude.com/claude-code)
@@ -97,7 +96,7 @@ PR を作ったら、**自動マージを予約する**（CI の `test` が通�
 & $gh pr merge <PR番号> --auto --squash
 ```
 
-- **予約しない PR**（`CLAUDE.md`「ブランチとコミット」の例外: `infra/` に触れる・epic を main に入れる・データの全再生成）は、ここを飛ばし、
+- **予約しない PR**（`docs/rules/git-workflow.md`「ブランチとコミット」の例外: `infra/` に触れる・epic を main に入れる・データの全再生成）は、ここを飛ばし、
   手順7で URL を提示してユーザーのマージを待つ。
 - 予約は、マージ先に必須のチェックがあるブランチ（main・`epic/**`。リポジトリのルールセット）でだけ行う。必須のチェックが無いブランチに
   `--auto` を付けると、CI を待たずにすぐマージされる。
