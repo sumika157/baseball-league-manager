@@ -987,7 +987,10 @@ class GameFieldingError(models.Model):
         return f"{self.player.name}（{self.position}）の{self.kind}"
 
 
-def _rating_field(label: str) -> models.PositiveSmallIntegerField:
+def _rating_field(
+    label: str,
+) -> "models.PositiveSmallIntegerField[float | int | str | None, int | None]":
+    # 空を許す列なので、django-stubs 6.1.3 から型引数に None が入る（無引数の注釈では合わない）
     """能力の1項目の列。項目名の表示は domain の `LABELS` が出典。野手と投手で片方は空。"""
     return models.PositiveSmallIntegerField(null=True, blank=True, verbose_name=label)
 
