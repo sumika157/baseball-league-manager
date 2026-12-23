@@ -122,7 +122,13 @@ $gh = "C:\Users\sumik\AppData\Local\Microsoft\WinGet\Packages\GitHub.cli_Microso
 
 ブランチを切ったら、その Issue を Project（[Baseball League Manager](https://github.com/users/sumika157/projects/2)）で「作業中」にする。
 epic は、統合ブランチを切ったら親 Issue を、タスクブランチを切ったら段階の sub-issue を動かす。
-未着手と完了は組み込みのワークフローが動かすが、作業中とレビュー待ちは自動では動かない（`open-pr` の手順3でレビュー待ちにする）。
+未着手と完了は組み込みのワークフローが動かすが、作業中とレビュー待ちは GitHub 側では自動で動かない（`open-pr` の手順3でレビュー待ちにする）。
+
+**作業中は、ユーザー側の PostToolUse フック `~/.claude/hooks/issue-develop-set-in-progress.sh` が動かす。**
+`gh issue develop <番号>` が成功すると、その Issue を下の手順で「作業中」にし、結果（「作業中にした」か失敗の理由）を返す。
+- 「作業中にした」と返ったら、手では何もしない。
+- 失敗が返ったとき、何も返らないとき（フックが無い環境・`gh issue develop` を使わずにブランチを切った場合）は、下の手順で手で動かす。
+- フックはリポジトリに無い（ユーザーの `~/.claude/` にある）。ID の表を直したら、フックの ID も合わせて直す。
 
 Bash から叩く（PowerShell では `--jq` の引用符が壊れる）:
 
@@ -137,11 +143,11 @@ id=$("$G" project item-add 2 --owner sumika157 --url https://github.com/sumika15
 | 状態 | 選択肢の ID | 誰が動かすか |
 | --- | --- | --- |
 | 未着手 | `92e26a15` | 組み込みワークフロー（Issue の作成時に自動で追加） |
-| 作業中 | `9247cb3f` | ここで動かす |
+| 作業中 | `9247cb3f` | フック（`gh issue develop` の後）。返ってこなければここで動かす |
 | レビュー待ち | `2d63e9ec` | `open-pr` の手順3 |
 | 完了 | `f8af4a11` | 組み込みワークフロー（Issue のクローズ時） |
 
-- **Project・フィールド・選択肢の ID の出典はこの表だけ。** 選択肢を作り直すと ID が変わるので、そのときはここを直す
+- **Project・フィールド・選択肢の ID の出典はこの表だけ。** 選択肢を作り直すと ID が変わるので、そのときはここを直す（作業中のフックの ID も）
   （`"$G" project field-list 2 --owner sumika157 --format json` で確かめられる）。
 - 載せるのは Issue だけ。PR は載せない（同じ作業のカードが2枚になる）。
 - 親 Issue を載せると、組み込みの「Auto-add sub-issues to project」が **sub-issue も自動で載せる。閉じた sub-issue も入る**

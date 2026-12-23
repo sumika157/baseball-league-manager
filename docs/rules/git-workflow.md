@@ -16,7 +16,7 @@
   - 計画にユーザーへの選択肢が含まれるときは、Issue の URL を提示したところで止め、回答を待ってから着手する。
   - 実装中に計画が変わったら Issue 本文を最新に直し、変えた理由をコメントに残す。
 - **PR は必ず Issue とリンクさせる。** ブランチは `gh issue develop` で Issue に紐づけて作り、PR を作ったらリンクしたかを確かめる（しなくてもエラーにならない）。
-- **Issue の状態は GitHub Projects（[Baseball League Manager](https://github.com/users/sumika157/projects/2)）で追う。** 作業中とレビュー待ちは自動では動かないので手で動かす
+- **Issue の状態は GitHub Projects（[Baseball League Manager](https://github.com/users/sumika157/projects/2)）で追う。** 作業中は `gh issue develop` の後にフックが動かし、レビュー待ちは手で動かす
   （手順は `issue-plan`）。**Project は状態だけを持つ。** 何を・なぜ・どの順では `docs/ROADMAP.md` と Issue に書く。
 - **タスクごとにブランチを切る。main に直接コミットしない。** 命名は `feature/` `fix/` `refactor/` `docs/` ＋ 英語の kebab-case（例: `feature/player-nationality`）。
 - **機能ごとにコミットする。** 複数の機能や無関係な修正を1つのコミットに混ぜない。1つの機能（実装＋テスト＋ドキュメント更新）は1コミットにまとめる。
