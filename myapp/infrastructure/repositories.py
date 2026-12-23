@@ -104,6 +104,7 @@ from ..domain.pennant.staff import (
     Appointment,
     ManagerStyle,
     StaffAssignment,
+    StaffDeparture,
     StaffMember,
     StaffRole,
     StaffTenure,
@@ -1917,7 +1918,8 @@ _SCOPE_ROWS_CHILD_FIRST: tuple[tuple[type[models.Model], str], ...] = (
     # 手動のチケットの値段も球団を指すので、球団を消す前に消す（#208 E2）
     (orm_models.PennantTicketPrice, "team__league"),
     # 首脳陣の就任は球団を指すので、球団を消す前に消す（#210 M1）。人は就任をたどって範囲が決まるので、選手と
-    # 同じく就任を消す前に id を控え、就任の後に消す（`_staff_member_ids`。指す側＝就任を先に消す順を守る）
+    # 同じく就任を消す前に id を控え、就任の後・選手の前に消す（`_staff_member_ids`。指す側＝就任を先に、
+    # 元の選手を指す人（#210 M2）を選手より先に消す順を守る）
     (orm_models.PennantStaffTenure, "team__league"),
     # 編成と戦力外の指名は選手を指すので、選手を消す前に消す（行から先に）
     (orm_models.PennantClubPlanEntry, "plan__team__league"),
@@ -1975,7 +1977,7 @@ def _staff_member_ids(scope: WorldScope) -> list[int]:
 
 
 def _delete_staff_members(member_ids: list[int]) -> None:
-    """控えた首脳陣の人を消す（就任を消した後に呼ぶ）。
+    """控えた首脳陣の人を消す（就任を消した後・選手を消す前に呼ぶ。人は元の選手を指す。#210 M2）。
 
     空でもクエリを1本出す（`id IN ()` は Django がクエリごと省く）。削除のクエリ数を首脳陣の有無によらず一定にする
     （`DeletionQueryCountTest`）。
@@ -2011,11 +2013,11 @@ _WORKSPACE_DETACHED_REFERENCES: tuple[tuple[type[models.Model], str, str], ...] 
 
 
 def _workspace_deleted_models() -> list[type[models.Model]]:
-    """ワークスペースの削除で消すモデル（消す順）: 範囲の行 → 選手・首脳陣の人 → ワークスペースの行。"""
+    """ワークスペースの削除で消すモデル（消す順）: 範囲の行 → 首脳陣の人・選手（人が選手を指す） → ワークスペース。"""
     return [
         *(model for model, _ in _SCOPE_ROWS_CHILD_FIRST),
-        orm_models.Player,
         orm_models.PennantStaffMember,
+        orm_models.Player,
         *(model for model, _ in _WORKSPACE_ROWS_CHILD_FIRST),
     ]
 
@@ -2807,6 +2809,7 @@ class DjangoStaffRepository:
 
     首脳陣はペナント専用で、実データの範囲には書けない。他の世界の首脳陣は、読めも書けもしない。
     1世界の就任は多くても球団の数 × 締めた回数なので、検査は世界の就任を全部読んで domain の関数に渡す。
+    元選手から就いた人（#210 M2）は名前・よみ・生年月日を選手から読み（`staff_member_of`）、書くときは写さない。
     """
 
     def __init__(self, scope: WorldScope) -> None:
@@ -2816,22 +2819,26 @@ class DjangoStaffRepository:
         rows = (
             staff_tenures_in(self._scope)
             .filter(Q(last_year__isnull=True) | Q(last_year__gte=year), first_year__lte=year)
-            .select_related("member")
+            .select_related("member__player")
             .order_by("team_id", "role")
         )
-        return [StaffAssignment(member=self._member(row.member), tenure=self._tenure(row)) for row in rows]
+        return [StaffAssignment(member=staff_member_of(row.member), tenure=self._tenure(row)) for row in rows]
+
+    def find_history(self) -> list[StaffAssignment]:
+        rows = staff_tenures_in(self._scope).select_related("member__player").order_by("team_id", "first_year", "id")
+        return [StaffAssignment(member=staff_member_of(row.member), tenure=self._tenure(row)) for row in rows]
 
     @transaction.atomic
-    def apply(self, *, retirements: Sequence[StaffTenure], appointments: Sequence[Appointment]) -> None:
-        if not retirements and not appointments:
+    def apply(self, *, departures: Sequence[StaffTenure], appointments: Sequence[Appointment]) -> None:
+        if not departures and not appointments:
             return
         if self._scope.is_real:
             raise InvalidWorld("首脳陣はペナントの世界にだけ保存できます。")
-        team_ids = {item.team_id for item in retirements} | {item.team_id for item in appointments}
+        team_ids = {item.team_id for item in departures} | {item.team_id for item in appointments}
         known = set(teams_in(self._scope).filter(id__in=team_ids).values_list("id", flat=True))
         if missing := sorted(team_ids - known):
             raise InvalidStaffTenure(f"この世界に無い球団の首脳陣は保存できません（id={missing[0]}）。")
-        years = {item.last_year for item in retirements if item.last_year is not None}
+        years = {item.last_year for item in departures if item.last_year is not None}
         years |= {item.first_year for item in appointments}
         if closed := closed_years(self._scope, years):
             raise AlreadyClosed(
@@ -2840,73 +2847,93 @@ class DjangoStaffRepository:
 
         rows = {row.id: row for row in staff_tenures_in(self._scope)}
         current = {row_id: self._tenure(row) for row_id, row in rows.items()}
-        closing: dict[int, int] = {}
-        for retired in retirements:
-            if retired.last_year is None:
-                raise InvalidStaffTenure("閉じる就任には最終年が要ります。")
+        closing: dict[int, StaffTenure] = {}
+        for departed in departures:
+            if departed.last_year is None or departed.left_via is None:
+                raise InvalidStaffTenure("閉じる就任には最終年と退いた理由が要ります。")
             row_id = next(
                 (
                     row_id
                     for row_id, tenure in current.items()
                     if tenure.is_current
                     and (tenure.member_id, tenure.team_id, tenure.role, tenure.first_year)
-                    == (retired.member_id, retired.team_id, retired.role, retired.first_year)
+                    == (departed.member_id, departed.team_id, departed.role, departed.first_year)
                 ),
                 None,
             )
             if row_id is None:
-                raise InvalidStaffTenure(f"閉じる就任が見つかりません（球団 id={retired.team_id}）。")
-            current[row_id] = retired
-            closing[row_id] = retired.last_year
-        # 新しい人はまだ id を持たないので、検査では重ならない仮の id（負の数）で就任を並べる
-        pending = [appointment.tenure(-index) for index, appointment in enumerate(appointments, start=1)]
+                raise InvalidStaffTenure(f"閉じる就任が見つかりません（球団 id={departed.team_id}）。")
+            current[row_id] = departed
+            closing[row_id] = departed
+        self._ensure_appointable(appointments, {tenure.member_id for tenure in current.values()})
+        # 新しい人はまだ id を持たないので、検査では重ならない仮の id（負の数）で就任を並べる。再就任は人の id のまま
+        pending = [
+            appointment.tenure(appointment.member.id if appointment.member.id is not None else -index)
+            for index, appointment in enumerate(appointments, start=1)
+        ]
         ensure_valid_tenures([*current.values(), *pending])
 
-        for row_id, last_year in closing.items():
+        for row_id, departed in closing.items():
             row = rows[row_id]
-            row.last_year = last_year
-            row.save(update_fields=["last_year"])
-        members = orm_models.PennantStaffMember.objects.bulk_create(
-            [self._member_row(appointment.member) for appointment in appointments]
+            row.last_year = departed.last_year
+            row.left_via = departed.left_via.value if departed.left_via is not None else None
+            row.save(update_fields=["last_year", "left_via"])
+        newcomers = [appointment for appointment in appointments if appointment.member.id is None]
+        created = iter(
+            orm_models.PennantStaffMember.objects.bulk_create(
+                [self._member_row(appointment.member) for appointment in newcomers]
+            )
         )
         orm_models.PennantStaffTenure.objects.bulk_create(
             [
                 orm_models.PennantStaffTenure(
-                    member_id=member.id,
+                    member_id=appointment.member.id if appointment.member.id is not None else next(created).id,
                     team_id=appointment.team_id,
                     role=appointment.role.value,
                     first_year=appointment.first_year,
                 )
-                for member, appointment in zip(members, appointments, strict=True)
+                for appointment in appointments
             ]
         )
+
+    def _ensure_appointable(self, appointments: Sequence[Appointment], world_members: set[int]) -> None:
+        """就ける人が、この世界の人（再就任）か、この世界の選手でまだ首脳陣でない人（元選手）かを確かめる。"""
+        if outsiders := sorted(
+            {a.member.id for a in appointments if a.member.id is not None and a.member.id not in world_members}
+        ):
+            raise InvalidStaffTenure(f"この世界に無い人は就けられません（id={outsiders[0]}）。")
+        player_ids = [a.member.player_id for a in appointments if a.member.id is None and a.member.player_id]
+        if len(player_ids) != len(set(player_ids)):
+            raise InvalidStaffTenure("同じ選手から2人の首脳陣は作れません。")
+        if not player_ids:
+            return
+        known = set(players_in(self._scope).filter(id__in=player_ids).values_list("id", flat=True))
+        if missing := sorted(set(player_ids) - known):
+            raise InvalidStaffTenure(f"この世界に無い選手は首脳陣にできません（id={missing[0]}）。")
+        # 選手と首脳陣は兼ねない（候補の条件は domain の `eligible_former_player`。ここは書き手を問わず止める最後の砦）
+        active = stints_in(self._scope).filter(player_id__in=player_ids, to_year__isnull=True)
+        if playing := sorted(set(active.values_list("player_id", flat=True))):
+            raise InvalidStaffTenure(f"現役の選手は首脳陣にできません（id={playing[0]}）。")
+        staffed = orm_models.PennantStaffMember.objects.filter(player_id__in=player_ids).values_list(
+            "player_id", flat=True
+        )
+        if taken := sorted(player_id for player_id in staffed if player_id is not None):
+            raise InvalidStaffTenure(f"既に首脳陣になった選手です（id={taken[0]}）。")
 
     @staticmethod
     def _member_row(member: StaffMember) -> orm_models.PennantStaffMember:
         style = member.style
+        # 元選手は選手を指すだけで、名前・よみ・生年月日は写さない（CHECK がどちらか一方を求める）
+        is_player = member.player_id is not None
         return orm_models.PennantStaffMember(
-            name=member.name,
-            name_kana=member.name_kana,
-            birth_date=member.birth_date,
+            name=None if is_player else member.name,
+            name_kana=None if is_player else member.name_kana,
+            birth_date=None if is_player else member.birth_date,
+            player_id=member.player_id,
             starter_leash=int(style.starter_leash),
             pinch_hitting=int(style.pinch_hitting),
             base_stealing=int(style.base_stealing),
             bunting=int(style.bunting),
-        )
-
-    @staticmethod
-    def _member(row: orm_models.PennantStaffMember) -> StaffMember:
-        return StaffMember(
-            id=row.id,
-            name=row.name,
-            name_kana=row.name_kana,
-            birth_date=row.birth_date,
-            style=ManagerStyle(
-                starter_leash=TacticLevel(row.starter_leash),
-                pinch_hitting=TacticLevel(row.pinch_hitting),
-                base_stealing=TacticLevel(row.base_stealing),
-                bunting=TacticLevel(row.bunting),
-            ),
         )
 
     @staticmethod
@@ -2917,7 +2944,39 @@ class DjangoStaffRepository:
             role=StaffRole(row.role),
             first_year=row.first_year,
             last_year=row.last_year,
+            left_via=StaffDeparture(row.left_via) if row.left_via else None,
         )
+
+
+def staff_identity_of(row: orm_models.PennantStaffMember) -> tuple[str, str, date]:
+    """首脳陣の人の名前・よみ・生年月日。元選手は選手から読む（`select_related("player")` で読んだ行を渡す）。"""
+    if row.player_id is not None:
+        player = row.player
+        assert player is not None and player.birth_date is not None, "元選手の首脳陣には生年月日のある選手がいる"
+        return player.name, player.name_kana, player.birth_date
+    assert row.name is not None and row.name_kana is not None and row.birth_date is not None, "架空の人は名前を持つ"
+    return row.name, row.name_kana, row.birth_date
+
+
+def staff_style_of(row: orm_models.PennantStaffMember) -> ManagerStyle:
+    return ManagerStyle(
+        starter_leash=TacticLevel(row.starter_leash),
+        pinch_hitting=TacticLevel(row.pinch_hitting),
+        base_stealing=TacticLevel(row.base_stealing),
+        bunting=TacticLevel(row.bunting),
+    )
+
+
+def staff_member_of(row: orm_models.PennantStaffMember) -> StaffMember:
+    name, name_kana, birth_date = staff_identity_of(row)
+    return StaffMember(
+        id=row.id,
+        name=name,
+        name_kana=name_kana,
+        birth_date=birth_date,
+        style=staff_style_of(row),
+        player_id=row.player_id,
+    )
 
 
 class DjangoDraftRepository:
@@ -3168,10 +3227,11 @@ class DjangoWorldRepository:
         for model, route in _SCOPE_ROWS_CHILD_FIRST:
             manager = model._default_manager
             manager.filter(_scope_rows_condition(model, route, scope))._raw_delete(manager.db)
+        # 首脳陣の人は元の選手を指す（PROTECT。#210 M2）ので、選手より先に消す
+        _delete_staff_members(staff_ids)
         for start in range(0, len(player_ids), _PLAYER_DELETE_CHUNK):
             chunk = player_ids[start : start + _PLAYER_DELETE_CHUNK]
             orm_models.Player.objects.filter(id__in=chunk)._raw_delete(orm_models.Player.objects.db)
-        _delete_staff_members(staff_ids)
 
         # 球団・リーグ・世界は数が少ないので、通常の削除でよい（担当者や受け持ちの参照も外れる）
         teams_in(scope).delete()
@@ -3335,10 +3395,11 @@ class DjangoWorkspaceRepository:
         for model, route in _SCOPE_ROWS_CHILD_FIRST:
             manager = model._default_manager
             manager.filter(_scope_rows_condition(model, route, scope))._raw_delete(manager.db)
+        # 首脳陣の人は元の選手を指す（PROTECT。#210 M2）ので、選手より先に消す
+        _delete_staff_members(staff_ids)
         for start in range(0, len(player_ids), _PLAYER_DELETE_CHUNK):
             chunk = player_ids[start : start + _PLAYER_DELETE_CHUNK]
             orm_models.Player.objects.filter(id__in=chunk)._raw_delete(orm_models.Player.objects.db)
-        _delete_staff_members(staff_ids)
         for model, column in _WORKSPACE_ROWS_CHILD_FIRST:
             manager = model._default_manager
             manager.filter(**{column: workspace_id})._raw_delete(manager.db)

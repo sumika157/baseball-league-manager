@@ -5,7 +5,7 @@
 - 年齢は生年月日から、その年の4月1日時点で数える
 - 架空の監督は45〜65歳、傾向は0を中心に対称（−2 5%・−1 20%・0 50%・+1 20%・+2 5%）
 - 退任の年齢の境（69歳までは確率、70歳は必ず、64歳は退任しない）
-- 締めるときの交代: 退任した球団と監督のいない球団に、翌年から後任が就く。同じ世界なら何度計算しても同じ
+- 就任を閉じるときは退いた理由が要る（#210 M2）。方針の傾きは引く重みを1段ずらし、傾き0は架空の監督と同じ引き方
 """
 
 from collections import Counter
@@ -17,20 +17,23 @@ from myapp.domain.pennant.staff import (
     MANDATORY_RETIREMENT_AGE,
     MAX_MANAGER_AGE,
     MIN_MANAGER_AGE,
+    STYLE_WEIGHTS,
     ManagerStyle,
-    StaffAssignment,
+    StaffDeparture,
     StaffMember,
     StaffRole,
     StaffTenure,
+    StyleLeans,
     age_in_year,
     draw_manager,
+    draw_style,
     ensure_valid_tenures,
+    leaned_weights,
     manager_retires,
-    plan_manager_changes,
     plan_opening_managers,
     tactics_of,
 )
-from myapp.domain.simulation.randomness import make_random
+from myapp.domain.simulation.randomness import make_random, weighted_index
 from myapp.domain.simulation.tactics import TacticLevel, Tactics
 
 from .markers import slow
@@ -59,13 +62,63 @@ class TenureTest(TestCase):
         self.assertFalse(open_ended.covers(2025))
         self.assertTrue(open_ended.covers(2040))
         self.assertTrue(open_ended.is_current)
-        closed = open_ended.close(2028)
+        closed = open_ended.close(2028, left_via=StaffDeparture.DISMISSED)
         self.assertEqual(closed.last_year, 2028)
         self.assertTrue(closed.covers(2028))
         self.assertFalse(closed.covers(2029))
         self.assertFalse(closed.is_current)
         with self.assertRaises(InvalidStaffTenure):
-            closed.close(2029)
+            closed.close(2029, left_via=StaffDeparture.RETIRED)
+
+
+class DepartureTest(TestCase):
+    """退いた理由（#210 M2）。閉じるときに必ず付け、いまも就いている就任には付けられない。"""
+
+    def test_closing_keeps_the_reason(self):
+        closed = tenure(first=2026).close(2028, left_via=StaffDeparture.REPLACED)
+        self.assertIs(closed.left_via, StaffDeparture.REPLACED)
+        self.assertEqual([item.label for item in StaffDeparture], ["退任", "解任", "交代"])
+
+    def test_a_current_tenure_cannot_have_a_reason(self):
+        with self.assertRaises(InvalidStaffTenure):
+            StaffTenure(1, 10, M, 2026, None, StaffDeparture.DISMISSED)
+
+    def test_seasons_through_counts_the_first_year_as_one(self):
+        self.assertEqual(tenure(first=2026).seasons_through(2025), 0)
+        self.assertEqual(tenure(first=2026).seasons_through(2026), 1)
+        self.assertEqual(tenure(first=2026).seasons_through(2028), 3)
+        self.assertEqual(tenure(first=2026, last=2027).seasons_through(2030), 2)
+
+
+class DrawStyleTest(TestCase):
+    """方針の傾き（#210 M2）。傾きの側へ重みを1段ずらし、傾き0は架空の監督（M1）と同じ引き方。"""
+
+    def test_no_lean_draws_like_m1(self):
+        """傾き0は、M1 の引き方（軸ごとに `STYLE_WEIGHTS` で1回）と乱数の消費まで同じ。"""
+        levels = list(STYLE_WEIGHTS)
+        for seed in range(30):
+            rng = make_random(seed)
+            expected = ManagerStyle(*[levels[weighted_index(rng, list(STYLE_WEIGHTS.values()))] for _ in range(4)])
+            self.assertEqual(draw_style(make_random(seed)), expected)
+            self.assertEqual(draw_style(make_random(seed), StyleLeans()), expected)
+
+    def test_lean_shifts_the_weights_by_one_level(self):
+        self.assertEqual(list(leaned_weights(0).values()), [0.05, 0.20, 0.50, 0.20, 0.05])
+        self.assertEqual([round(w, 2) for w in leaned_weights(1).values()], [0.0, 0.05, 0.20, 0.50, 0.25])
+        self.assertEqual([round(w, 2) for w in leaned_weights(-1).values()], [0.25, 0.50, 0.20, 0.05, 0.0])
+
+    def test_leaned_axes_move_and_others_stay(self):
+        leans = StyleLeans(base_stealing=1, bunting=-1)
+        stealing = [draw_style(make_random(seed), leans).base_stealing for seed in range(400)]
+        bunting = [draw_style(make_random(seed), leans).bunting for seed in range(400)]
+        self.assertGreater(sum(stealing) / 400, 0.7)
+        self.assertLess(sum(bunting) / 400, -0.7)
+        self.assertNotIn(TacticLevel.MUCH_LESS, stealing)
+        self.assertNotIn(TacticLevel.MUCH_MORE, bunting)
+
+    def test_a_lean_out_of_range_is_rejected(self):
+        with self.assertRaises(ValueError):
+            StyleLeans(base_stealing=2)
 
 
 class EnsureValidTenuresTest(TestCase):
@@ -145,41 +198,3 @@ class PlanOpeningManagersTest(TestCase):
         first = plan_opening_managers({11: 1, 12: 2}, year=2026, world_seed=7, used_names=set())
         again = plan_opening_managers({21: 1, 22: 2}, year=2026, world_seed=7, used_names=set())
         self.assertEqual([a.member for a in first], [a.member for a in again])
-
-
-class PlanManagerChangesTest(TestCase):
-    YEAR = 2030
-
-    def serving(self, birth: date, team_id=10) -> StaffAssignment:
-        return StaffAssignment(member=member(1, birth), tenure=tenure(1, team_id, 2026))
-
-    def test_a_manager_who_will_be_seventy_retires_and_a_successor_starts_next_year(self):
-        # 2031年4月1日に70歳
-        changes = plan_manager_changes(
-            [self.serving(date(1961, 3, 1))], [10], year=self.YEAR, world_seed=1, used_names=set()
-        )
-        self.assertEqual(changes.retirements, (tenure(1, 10, 2026, self.YEAR),))
-        self.assertEqual(len(changes.appointments), 1)
-        appointment = changes.appointments[0]
-        self.assertEqual((appointment.team_id, appointment.first_year), (10, self.YEAR + 1))
-        self.assertEqual(changes.count, 1)
-
-    def test_a_young_manager_stays(self):
-        changes = plan_manager_changes(
-            [self.serving(date(1980, 1, 1))], [10], year=self.YEAR, world_seed=1, used_names=set()
-        )
-        self.assertEqual(changes.retirements, ())
-        self.assertEqual(changes.appointments, ())
-
-    def test_a_team_without_a_manager_gets_one_from_next_year(self):
-        changes = plan_manager_changes([], [10, 11], year=self.YEAR, world_seed=1, used_names=set())
-        self.assertEqual(changes.retirements, ())
-        self.assertEqual([(a.team_id, a.first_year) for a in changes.appointments], [(10, 2031), (11, 2031)])
-
-    def test_the_result_is_reproducible(self):
-        serving = [
-            StaffAssignment(member=member(i, date(1964, 1, 1)), tenure=tenure(i, 10 + i, 2026)) for i in range(3)
-        ]
-        first = plan_manager_changes(serving, [10, 11, 12], year=self.YEAR, world_seed=3, used_names=set())
-        again = plan_manager_changes(serving, [10, 11, 12], year=self.YEAR, world_seed=3, used_names=set())
-        self.assertEqual(first, again)

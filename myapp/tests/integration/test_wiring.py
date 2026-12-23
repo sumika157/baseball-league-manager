@@ -29,6 +29,7 @@ from myapp.application.pennant_finance import ClubFinanceService, TicketPriceSer
 from myapp.application.pennant_foreign_signing import ForeignSigningService
 from myapp.application.pennant_history import PennantHistoryService
 from myapp.application.pennant_home import PennantHomeService
+from myapp.application.pennant_manager_market import ManagerMarketReader
 from myapp.application.pennant_midseason import MidseasonRegistrationService
 from myapp.application.pennant_midseason_review import MidseasonReview
 from myapp.application.pennant_offseason import PennantOffseasonService
@@ -421,6 +422,7 @@ class BuildServiceTest(SimpleTestCase):
         self._assert_wired(service, PennantOffseasonService)
         self._assert_wired(service._phase, OffseasonPhase)
         self._assert_wired(service._inputs, OffseasonInputsReader)
+        self._assert_wired(service._managers, ManagerMarketReader)
 
     def test_pennant_draft_service_dependencies_are_wired(self):
         """ドラフト会議（#297 D3）も、局面の検査と入力の読み口まで依存を全部渡す（締める処理と同じ組み立て）。"""
@@ -1033,6 +1035,10 @@ class PennantOffseasonScopeTest(SimpleTestCase):
             with self.subTest(dependency=name):
                 self.assertEqual(getattr(service, name)._scope, WORLD7)
         self.assertEqual(service._titles._game_list_query._scope, WORLD7, "タイトルを導くのも世界の範囲のサービス")
+        # 監督の人事の材料（#210 M2）も、首脳陣・引退した選手・過去の順位を世界の範囲で読む
+        self.assertEqual(service._managers._candidates._scope, WORLD7)
+        self.assertIs(service._managers._staff, service._staff, "首脳陣は締める処理と同じ実体で読み書きする")
+        self.assertEqual(service._managers._finishes._games._scope, WORLD7)
         self._assert_parts_in_world(service, 7)
 
     def test_the_draft_meeting_is_fixed_to_the_given_world(self):

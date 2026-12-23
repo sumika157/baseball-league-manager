@@ -104,6 +104,7 @@ from myapp.infrastructure.queries import (
     DjangoGameListQuery,
     DjangoHomeStadiumQuery,
     DjangoInvitationPreviewQuery,
+    DjangoManagerCandidateQuery,
     DjangoOffseasonQuery,
     DjangoPayrollQuery,
     DjangoPennantActivityQuery,
@@ -1116,16 +1117,49 @@ def _staff_repository(t: WorkspaceCase) -> None:
     member = StaffMember(name="越境の監督", name_kana="エッキョウ", birth_date=date(1970, 1, 1), style=ManagerStyle())
     appointment = Appointment(member, t.b_world_team_id, StaffRole.MANAGER, year + 5)
     with t.assertRaises(InvalidWorld):
-        DjangoStaffRepository(t.a).apply(retirements=[], appointments=[appointment])
+        DjangoStaffRepository(t.a).apply(departures=[], appointments=[appointment])
     with t.assertRaises(InvalidStaffTenure):
         DjangoStaffRepository(WorldScope.pennant(t.workspace.id, t.a_world_id)).apply(
-            retirements=[], appointments=[appointment]
+            departures=[], appointments=[appointment]
         )
+    # B の世界の人（再就任）・B の世界の選手（元選手）は、A の世界の球団にも就けられない（#210 M2）
+    a_world = WorldScope.pennant(t.workspace.id, t.a_world_id)
+    a_team_id = orm_models.Team.objects.filter(league__world_id=t.a_world_id).values_list("id", flat=True).first()
+    assert a_team_id is not None
+    b_member = orm_models.PennantStaffMember.objects.get(tenures__team_id=t.b_world_team_id)
+    b_player = orm_models.Player.objects.get(id=t.b_world_player_id)
+    assert b_player.birth_date is not None
+    strangers = {
+        "B の人": StaffMember(
+            name="越境の監督",
+            name_kana="エッキョウ",
+            birth_date=date(1970, 1, 1),
+            style=ManagerStyle(),
+            id=b_member.id,
+        ),
+        "B の選手": StaffMember(
+            name=b_player.name,
+            name_kana=b_player.name_kana,
+            birth_date=b_player.birth_date,
+            style=ManagerStyle(),
+            player_id=b_player.id,
+        ),
+    }
+    for label, stranger in strangers.items():
+        with t.subTest(label), t.assertRaisesRegex(InvalidStaffTenure, "この世界に無い"):
+            DjangoStaffRepository(a_world).apply(
+                departures=[], appointments=[Appointment(stranger, a_team_id, StaffRole.MANAGER, year + 5)]
+            )
     after = (list(b_tenures.values()), orm_models.PennantStaffMember.objects.count())
     t.assertEqual(after, before, "A の範囲で B の世界の球団に首脳陣を書いた")
+    for scope in _a_scopes(t):
+        history = DjangoStaffRepository(scope).find_history()
+        t.assertNotIn(t.b_world_team_id, {a.tenure.team_id for a in history}, f"{scope} で B の監督の履歴が読めた")
     # 空振りの防止: B の世界の範囲では読める
     serving = DjangoStaffRepository(_b_world(t)).find_serving(year)
     t.assertIn(t.b_world_team_id, {a.tenure.team_id for a in serving})
+    history = DjangoStaffRepository(_b_world(t)).find_history()
+    t.assertIn(t.b_world_team_id, {a.tenure.team_id for a in history})
 
 
 def _staff_query(t: WorkspaceCase) -> None:
@@ -1140,6 +1174,19 @@ def _staff_query(t: WorkspaceCase) -> None:
     # 空振りの防止: B の世界の範囲では読め、就任の年で引ける
     t.assertTrue(DjangoStaffQuery(_b_world(t)).for_team(t.b_world_team_id))
     t.assertIn(t.b_world_team_id, {row.team_id for row in DjangoStaffQuery(_b_world(t)).changed_at(year - 1)})
+
+
+def _manager_candidate_query(t: WorkspaceCase) -> None:
+    """監督の候補の材料（引退した選手の経歴。#210 M2）。B の世界で引退した選手は、A の範囲では候補の材料に出ない。"""
+    orm_models.PlayerStint.objects.filter(player_id=t.b_world_player_id).update(to_year=B_YEAR, left_via="引退")
+    orm_models.Player.objects.filter(id=t.b_world_player_id).update(birth_date=date(1980, 6, 1))
+    window = {"born_from": date(1900, 1, 1), "born_to": date(2000, 1, 1)}
+    for scope in _a_scopes(t):
+        careers = DjangoManagerCandidateQuery(scope).careers(B_YEAR + 5, **window)
+        t.assertNotIn(t.b_world_player_id, {career.player_id for career in careers}, f"{scope} で B の選手が読めた")
+    # 空振りの防止: B の世界の範囲では読める
+    careers = DjangoManagerCandidateQuery(_b_world(t)).careers(B_YEAR + 5, **window)
+    t.assertIn(t.b_world_player_id, {career.player_id for career in careers})
 
 
 def _postseason_query(t: WorkspaceCase) -> None:
@@ -1374,6 +1421,7 @@ CHECKS: dict[type, Callable[[WorkspaceCase], None]] = {
     DjangoPayrollQuery: _payroll_query,
     DjangoStaffRepository: _staff_repository,
     DjangoStaffQuery: _staff_query,
+    DjangoManagerCandidateQuery: _manager_candidate_query,
     DjangoPostseasonQuery: _postseason_query,
     DjangoPostseasonStatsQuery: _postseason_stats_query,
     DjangoPlayerFieldingQuery: _player_fielding_query,

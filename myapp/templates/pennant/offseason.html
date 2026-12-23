@@ -86,7 +86,7 @@
   </form>
 {% endif %}
 
-{% comment %}監督の交代（世界の全球団。高齢の退任と後任・監督のいなかった球団への就任。#210 M1）。読むだけ。{% endcomment %}
+{% comment %}監督の交代（世界の全球団。高齢の退任・解任と後任・監督のいなかった球団への就任。#210 M1・M2）。読むだけ。{% endcomment %}
 <div class="card mb-4" id="managers">
   <div class="card-header">監督の交代（{{ manager_changes|length }}球団）</div>
   <div class="card-body p-0">
@@ -105,8 +105,8 @@
             {% for change in manager_changes %}
               <tr {% if change.team_id == summary.own_team_id %}class="fw-semibold"{% endif %}>
                 <td><a href="{% scoped_url 'player_list' change.team_id %}" class="player-name">{{ change.team_name }}</a></td>
-                <td>{% if change.predecessor_name %}{{ change.predecessor_name }}（{{ change.predecessor_age }}歳・退任）{% else %}<span class="stat-muted">—</span>{% endif %}</td>
-                <td>{{ change.successor_name }}（{{ change.successor_age }}歳）</td>
+                <td>{% if change.predecessor_name %}{{ change.predecessor_name }}（{{ change.predecessor_age }}歳{% if change.reason %}・{{ change.reason }}{% endif %}）{% else %}<span class="stat-muted">—</span>{% endif %}</td>
+                <td>{{ change.successor_name }}（{{ change.successor_age }}歳）<span class="stat-muted small ms-1">{{ change.successor_origin }}</span></td>
                 <td>{{ change.successor_style }}</td>
               </tr>
             {% endfor %}

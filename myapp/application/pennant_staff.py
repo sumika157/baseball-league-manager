@@ -3,7 +3,8 @@
 - 読み口（`StaffReader`）: 進める処理が、その年の球団ごとの采配の傾向を1回のクエリで読む。**監督のいない球団
   （この機能より前の世界）は標準の傾向（`Tactics.STANDARD`）で補う。補う場所はここ1つ**
 - 参照のサービス（`PennantStaffViewService`）: GM ホームの「監督」カード・球団史の「監督」列・オフの結果の
-  「監督の交代」。参照クエリ（`StaffQuery`）から DTO を作るだけで、書き込みの導線は持たない。
+  「監督の交代」（退いた理由と後任の出どころ。#210 M2）。参照クエリ（`StaffQuery`）から DTO を作るだけで、
+  書き込みの導線は持たない。
   球団の画面のサービス（`TeamViewService`）には足さない（対象が違う。CLAUDE.md「サービスは対象ごとに分ける」）
 
 書くのは世界の作成（`PennantWorldService`）とシーズンを締める処理（`PennantOffseasonService`）だけ。
@@ -13,6 +14,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
 
+from ..domain.pennant.manager_market import CandidateOrigin
 from ..domain.pennant.staff import ManagerStyle, StaffRole, age_in_year, tactics_of
 from ..domain.repositories import StaffRepository
 from ..domain.simulation.tactics import TacticAxis, Tactics
@@ -89,19 +91,38 @@ class PennantStaffViewService:
         ]
 
     def manager_changes(self, year: int) -> list[ManagerChangeRow]:
-        """`year` を締めたときの監督の交代（球団の id の順）。後任が就いた球団だけ。"""
+        """`year` を締めたときの監督の交代（球団の id の順）。後任が就いた球団だけ。
+
+        前任の退いた理由（#210 M2。M1 で閉じた就任は空）と、後任の出どころ（`successor_origin`）を添える。
+        """
         rows = _managers(self._staff.changed_at(year))
-        retired = {row.team_id: row for row in rows if row.last_year == year}
-        return [
-            ManagerChangeRow(
-                team_id=row.team_id,
-                team_name=row.team_name,
-                successor_name=row.name,
-                successor_age=_age(row, year + 1),
-                successor_style=style_summary(tactic_cells(row.style)),
-                predecessor_name=retired[row.team_id].name if row.team_id in retired else "",
-                predecessor_age=_age(retired[row.team_id], year) if row.team_id in retired else None,
+        departed = {row.team_id: row for row in rows if row.last_year == year}
+        changes: list[ManagerChangeRow] = []
+        for row in rows:
+            if row.first_year != year + 1:
+                continue
+            before = departed.get(row.team_id)
+            changes.append(
+                ManagerChangeRow(
+                    team_id=row.team_id,
+                    team_name=row.team_name,
+                    successor_name=row.name,
+                    successor_age=_age(row, year + 1),
+                    successor_style=style_summary(tactic_cells(row.style)),
+                    predecessor_name=before.name if before is not None else "",
+                    predecessor_age=_age(before, year) if before is not None else None,
+                    reason=before.left_via.label if before is not None and before.left_via is not None else "",
+                    successor_origin=successor_origin(row),
+                )
             )
-            for row in rows
-            if row.first_year == year + 1
-        ]
+        return changes
+
+
+def successor_origin(row: StaffTenureRow) -> str:
+    """後任の出どころの表記。同じ人の前の就任があれば「前○○監督」、元選手なら「元選手（元○○）」、ほかは「新任」。"""
+    if row.previous_team_name:
+        return f"前{row.previous_team_name}監督"
+    if row.player_id is not None:
+        player = CandidateOrigin.PLAYER.label
+        return f"{player}（元{row.player_team_name}）" if row.player_team_name else player
+    return CandidateOrigin.FICTIONAL.label

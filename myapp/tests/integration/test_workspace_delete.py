@@ -101,11 +101,11 @@ def _rows_of(workspace_id: int) -> dict[str, set[int]]:
 
 
 def _deleted_models() -> list[type[models.Model]]:
-    """削除の順（子から親へ）: 範囲の行 → 選手・首脳陣の人 → ワークスペースの行。"""
+    """削除の順（子から親へ）: 範囲の行 → 首脳陣の人・選手（元選手の人が選手を指す） → ワークスペースの行。"""
     return [
         *(model for model, _ in _SCOPE_ROWS_CHILD_FIRST),
-        orm_models.Player,
         orm_models.PennantStaffMember,
+        orm_models.Player,
         *(model for model, _ in _WORKSPACE_ROWS_CHILD_FIRST),
     ]
 

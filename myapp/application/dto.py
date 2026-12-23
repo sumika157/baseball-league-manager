@@ -25,7 +25,7 @@ from ..domain.pennant.payroll_cap import PAYROLL_CAP_RATE
 from ..domain.pennant.postseason import PostseasonFormat, PostseasonResult, PostseasonStatus
 from ..domain.pennant.ratings import PlayerRatings
 from ..domain.pennant.season import SeasonPhase
-from ..domain.pennant.staff import ManagerStyle, StaffRole, StaffTenure
+from ..domain.pennant.staff import ManagerStyle, StaffDeparture, StaffRole, StaffTenure
 from ..domain.pennant.ticket_price import TicketPrice
 from ..domain.services.free_agency import SERVICE_DAYS_PER_SEASON
 from ..domain.services.rankings import Title
@@ -2329,8 +2329,10 @@ class SeasonClosed:
     reverted_club_count: int
     # 翌年の日程の試合数
     fixture_count: int
-    # 新しく就いた監督の数（高齢の退任の後任と、監督のいなかった球団への就任。#210 M1）
+    # 新しく就いた監督の数（退いた監督の後任と、監督のいなかった球団への就任。#210 M1）
     manager_changes: int = 0
+    # そのうち AI 球団が成績で解任した監督の数（#210 M2）
+    manager_dismissals: int = 0
     # 契約更改（#40 K1a）の人数と、年俸の総額の増減（翌年 − 締めた年。円）
     renewal_count: int = 0
     renewal_change: int = 0
@@ -4221,6 +4223,13 @@ class StaffTenureRow:
     first_year: int
     # いまも就いていれば None
     last_year: int | None
+    # 退いた理由（#210 M2）。いまも就いている・M1 で閉じた就任は None
+    left_via: StaffDeparture | None = None
+    # 元選手から就いた人の選手（架空の人は None）と、その選手が最後に在籍した球団の名前
+    player_id: int | None = None
+    player_team_name: str = ""
+    # 同じ人の、この就任より前の最後の就任の球団の名前（前監督から就いた人。初めての就任は空）
+    previous_team_name: str = ""
 
     def covers(self, year: int) -> bool:
         """その年に就いているか（判定の出典は domain の `StaffTenure.covers`）。"""
@@ -4271,3 +4280,7 @@ class ManagerChangeRow:
     predecessor_name: str = ""
     # 前任の退任時（締めた年）の年齢。前任がいなければ None
     predecessor_age: int | None = None
+    # 前任が退いた理由（「退任」「解任」「交代」。#210 M2）。前任がいない・M1 で閉じた就任は空
+    reason: str = ""
+    # 後任の出どころ（「元選手（元○○）」「前○○監督」「新任」。#210 M2）
+    successor_origin: str = ""
