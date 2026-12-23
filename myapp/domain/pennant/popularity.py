@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from ..exceptions import InvalidPopularity
 from ..simulation.randomness import game_seed, make_random, normal
 from ..value_objects import Season
+from .attachment import Attachment
 from .offseason_player import TrackRecord
 from .ticket_price import TicketPrice
 
@@ -122,16 +123,18 @@ class PopularityFactors:
     ticket_price: TicketPrice = TicketPrice.STANDARD
 
 
-def star_power(records: Iterable[TrackRecord]) -> float:
-    """球団のスター選手の力（0〜`STAR_CAP`）。いま在籍している選手の実績（`TrackRecord`）から導く。
+def star_power(members: Iterable[tuple[TrackRecord, Attachment]]) -> float:
+    """球団のスター選手の力（0〜`STAR_CAP`）。いま在籍している選手の実績（`TrackRecord`）と愛着から導く。
 
     タイトルを取った選手（1人で `STAR_MAX_TITLES` 個まで数える）と、生え抜きで長く在籍した選手が力になる。
+    生え抜きの項には愛着の倍率（`Attachment.star_factor`。低い 0.5・普通 1.0・高い 1.25。#40 K1c・#395 Q6）を掛ける
+    （愛着が普通なら、愛着を入れる前と同じ値）。
     """
     total = 0.0
-    for record in records:
+    for record, attachment in members:
         total += STAR_PER_TITLE * min(record.titles, STAR_MAX_TITLES)
         if record.homegrown and record.seasons >= STAR_HOMEGROWN_SEASONS:
-            total += STAR_HOMEGROWN
+            total += STAR_HOMEGROWN * attachment.star_factor
     return min(total, STAR_CAP)
 
 

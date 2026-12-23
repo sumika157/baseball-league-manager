@@ -134,6 +134,7 @@ from .repositories import (
     game_pitching_of,
     league_usage,
     pitching_totals,
+    plate_appearances_and_outs_by_year,
     profile_of,
     stadium_profile_of,
     stadium_usage,
@@ -1296,23 +1297,25 @@ class DjangoWorldSummaryQuery:
 class DjangoSeasonPlayingTimeQuery:
     """SeasonPlayingTimeQuery の Django ORM 実装。範囲（`WorldScope`）の中の、その年の公式戦だけを数える。
 
-    打席数は打撃の集計（`batting_totals`。`BattingLine.plate_appearances` が出典で、打撃妨害・走塁妨害は
-    含まない）から、アウト数は投球回の集計（`pitching_totals`。5.2 = 17アウトの換算は
-    `InningsPitched` が出典）から取る。
+    打席数は打撃の合計の `BattingLine.plate_appearances`（打撃妨害・走塁妨害は含まない）、アウト数は
+    投球回の合計（5.2 = 17アウトの換算は `InningsPitched` が出典）。どちらも
+    `plate_appearances_and_outs_by_year` が年をまとめて1回ずつ集計する。
     """
 
     def __init__(self, scope: WorldScope) -> None:
         self._scope = scope
 
     def for_year(self, year: int) -> dict[int, PlayingTime]:
-        games = Q(game__year=year)
-        batting = batting_totals(self._scope, stages=StageFilter.REGULAR_ONLY, games=games)
-        pitching = pitching_totals(self._scope, stages=StageFilter.REGULAR_ONLY, games=games)
-        appearances = {player_id: line.plate_appearances for player_id, line in batting.items()}
-        outs = {player_id: line.innings.outs for player_id, line in pitching.items()}
+        return self.for_years([year])[year]
+
+    def for_years(self, years: Collection[int]) -> dict[int, dict[int, PlayingTime]]:
+        found = plate_appearances_and_outs_by_year(self._scope, stages=StageFilter.REGULAR_ONLY, years=years)
         return {
-            player_id: PlayingTime(plate_appearances=appearances.get(player_id, 0), outs=outs.get(player_id, 0))
-            for player_id in sorted(appearances.keys() | outs.keys())
+            year: {
+                player_id: PlayingTime(plate_appearances=appearances, outs=outs)
+                for player_id, (appearances, outs) in players.items()
+            }
+            for year, players in found.items()
         }
 
 
@@ -1700,21 +1703,25 @@ class DjangoPayrollQuery:
                         is_foreign=is_foreign,
                         draft_year=draft_year,
                         joined_year=from_year,
-                        salary=salaries.get((player_id, year)),
+                        salary=salaries[(player_id, year)][0] if (player_id, year) in salaries else None,
+                        holdout=(player_id, year) in salaries and salaries[(player_id, year)][1],
                     )
         return [found[key] for key in sorted(found)]
 
-    def _salaries(self, stints: QuerySet[orm_models.PlayerStint], years: list[int]) -> dict[tuple[int, int], int]:
-        """(選手, 年) → その年を期間に含む契約の年俸（円）。選手は在籍の副問い合わせで絞る（id を並べない）。"""
+    def _salaries(
+        self, stints: QuerySet[orm_models.PlayerStint], years: list[int]
+    ) -> dict[tuple[int, int], tuple[int, bool]]:
+        """(選手, 年) → その年を期間に含む契約の年俸（円）と保留の印（#40 K1c）。選手は在籍の副問い合わせで絞る
+        （id を並べない）。"""
         rows = (
             salary_contracts_in(self._scope)
             .filter(player_id__in=stints.values("player_id"), first_year__lte=years[-1], last_year__gte=years[0])
-            .values_list("player_id", "first_year", "last_year", "salary")
+            .values_list("player_id", "first_year", "last_year", "salary", "holdout")
         )
         wanted = set(years)
         return {
-            (player_id, year): salary
-            for player_id, first_year, last_year, salary in rows
+            (player_id, year): (salary, holdout)
+            for player_id, first_year, last_year, salary, holdout in rows
             for year in range(first_year, last_year + 1)
             if year in wanted
         }

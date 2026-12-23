@@ -72,12 +72,17 @@ class Salary:
 
 @dataclass(frozen=True)
 class SalaryContract:
-    """選手ひとりの年俸の契約（最初の年〜最後の年。年額 `salary`）。球団は持たない（在籍から引く）。"""
+    """選手ひとりの年俸の契約（最初の年〜最後の年。年額 `salary`）。球団は持たない（在籍から引く）。
+
+    `holdout` は、この契約が契約更改で保留して妥結したものか（#40 K1c。**保留の唯一の出典**。希望額と提示額は
+    保存しない）。新人・獲得した外国人・補った契約は保留しない。
+    """
 
     player_id: int
     first_year: int
     last_year: int
     salary: Salary
+    holdout: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "first_year", Season(self.first_year).year)
@@ -86,9 +91,9 @@ class SalaryContract:
             raise InvalidSalaryContract("契約の最後の年が最初の年より前になっています。")
 
     @classmethod
-    def for_year(cls, player_id: int, year: int, salary: Salary) -> SalaryContract:
-        """1年の契約（K1a の契約はすべてこれ）。"""
-        return cls(player_id=player_id, first_year=year, last_year=year, salary=salary)
+    def for_year(cls, player_id: int, year: int, salary: Salary, *, holdout: bool = False) -> SalaryContract:
+        """1年の契約（K1a の契約はすべてこれ）。`holdout` は保留して妥結した更改か（#40 K1c）。"""
+        return cls(player_id=player_id, first_year=year, last_year=year, salary=salary, holdout=holdout)
 
     def covers(self, year: int) -> bool:
         """`year` 年がこの契約の期間に入るか。"""

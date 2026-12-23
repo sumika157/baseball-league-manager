@@ -28,6 +28,7 @@ from statistics import fmean, median, pstdev
 
 from myapp.application.pennant_payroll_cap import cap_of
 from myapp.application.pennant_world import ForkSource
+from myapp.domain.pennant.attachment import Attachment, AttachmentGrade, RenewalRecord, derive_attachment
 from myapp.domain.pennant.contract import Salary
 from myapp.domain.pennant.development import (
     MidseasonClub,
@@ -403,8 +404,10 @@ def offseason_clubs(
     pitching: dict[int, PitchingLine],
     *,
     caps: dict[int, PayrollCap],
+    attachments: dict[int, Attachment] | None = None,
 ) -> list[OffseasonClub]:
-    """締める処理の材料。`caps` は翌年の年俸の上限（#40 K1b。締める年の収入から）。"""
+    """締める処理の材料。`caps` は翌年の年俸の上限（#40 K1b。締める年の収入から）、`attachments` は選手ごとの愛着
+    （#40 K1c。`attachments_of`。無い選手は中立）。"""
     by_team: dict[int, list[OffseasonPlayer]] = {team_id: [] for team_id in teams}
     for member in members:
         by_team[member.team_id].append(
@@ -419,6 +422,7 @@ def offseason_clubs(
                 playing_time=_playing_time(batting, pitching, member.player_id),
                 promoted_year=member.promoted_year,
                 salary=member.salary,
+                attachment=(attachments or {}).get(member.player_id, Attachment.NEUTRAL),
             )
         )
     return [
@@ -902,7 +906,7 @@ def format_salaries(members: Sequence[Member]) -> str:
 
 
 def format_offseason_caps(
-    plan: OffseasonPlan, clubs: Sequence[OffseasonClub], departures: Departures, year: int
+    plan: OffseasonPlan, clubs: Sequence[OffseasonClub], departures: Departures, year: int, *, world_seed: int
 ) -> str:
     """オフの年俸の上限（#40 K1b）を1行にまとめる。上限に当たった球団（更改の上げ幅を縮めた・外国人を上限で
     獲得しなかった）の数と割合、上限で獲得しなかった外国人の人数、翌年の合計と上限。"""
@@ -914,7 +918,8 @@ def format_offseason_caps(
     squeezed = set()
     for team in departures.draft_teams:
         budget = renewal_budget(team, caps[team.team_id])
-        full = payroll(r.salary for r in decide_renewals(survivors.get(team.team_id, []), year=year, budget=None))
+        offers = decide_renewals(survivors.get(team.team_id, []), year=year, budget=None, world_seed=world_seed)
+        full = payroll(r.offer for r in offers)
         if full > budget:
             squeezed.add(team.team_id)
     renewed = {renewal.player_id: renewal.salary for renewal in plan.renewals}
@@ -934,6 +939,44 @@ def format_offseason_caps(
         f"翌年の合計 平均 {fmean(totals.values()) / OKU:.1f}億円・"
         f"上限 平均 {fmean(c.yen for c in caps.values()) / OKU:.1f}・"
         f"翌年の開幕で上限を超える球団 {len(over)}"
+    )
+
+
+def attachments_of(
+    members: Sequence[Member], history: dict[int, list[RenewalRecord]], year: int
+) -> dict[int, Attachment]:
+    """締める年 `year` の選手ごとの愛着（#40 K1c。domain の `derive_attachment`）。更改の記録はメモリの上に持つ
+    （`history`。アプリは契約と相場から導き直す）。在籍年数は今の在籍の開始年から数え、生え抜きは数えない（分岐した
+    選手の入団の経路をメモリに持たないため。生え抜きの上乗せは最大 0.03 で、区分はほとんど動かない）。"""
+    return {
+        m.player_id: derive_attachment(
+            history.get(m.player_id, ()), homegrown=False, seasons=year - m.joined_year + 1, year=year
+        )
+        for m in members
+    }
+
+
+def format_holdouts(plan: OffseasonPlan, clubs: Sequence[OffseasonClub]) -> str:
+    """契約更改の保留（#40 K1c）を1行にまとめる。保留の人数と支配下の更改に占める割合、1球団あたりの人数、
+    妥結で増えた総額（妥結額 − 提示額）、愛着の分布（締める年の支配下）。"""
+    team_of = {player.player_id: club.team_id for club in clubs for player in club.players}
+    registered = {
+        player.player_id for club in clubs for player in club.players if player.contract is ContractStatus.REGISTERED
+    }
+    held = [renewal for renewal in plan.renewals if renewal.holdout]
+    counted = [renewal for renewal in plan.renewals if renewal.player_id in registered]
+    per_team = Counter(team_of[renewal.player_id] for renewal in held)
+    counts = [per_team.get(club.team_id, 0) for club in clubs]
+    grades = Counter(
+        player.attachment.grade for club in clubs for player in club.players if player.player_id in registered
+    )
+    total = sum(grades.values()) or 1
+    return (
+        f"保留: {len(held)}人（支配下の更改 {len(counted)}人の {len(held) / max(len(counted), 1):.1%}）・"
+        f"1球団あたり 平均 {fmean(counts):.1f}人（{min(counts)}〜{max(counts)}）・"
+        f"妥結で増えた総額 {sum(r.salary.yen - r.offer.yen for r in held) / OKU:.1f}億円  "
+        "愛着（支配下）: "
+        + "・".join(f"{grade.label} {grades.get(grade, 0) / total:.1%}" for grade in AttachmentGrade)
     )
 
 
@@ -1036,6 +1079,8 @@ def run_seasons(
     manager_changes: int | None = None
     # 球団ごとの、いまの監督の就任の初年
     manager_since = dict.fromkeys(teams, year)
+    # 選手ごとの契約更改の記録（愛着の材料。#40 K1c。アプリは契約と相場から導き直す）
+    renewal_history: dict[int, list[RenewalRecord]] = {}
     for season in range(seasons):
         current = year + season
         say("")
@@ -1089,6 +1134,7 @@ def run_seasons(
             batting,
             pitching,
             caps={team_id: cap_of(popularity.revenues.get(team_id), None) for team_id in teams},
+            attachments=attachments_of(members, renewal_history, current),
         )
         plan = plan_offseason(
             clubs,
@@ -1106,11 +1152,14 @@ def run_seasons(
         say(f"---- {current}年のオフ（計算 {elapsed * 1000:.0f} ms）----")
         say(format_offseason(plan, members, current))
         say(format_renewals(plan))
+        say(format_holdouts(plan, clubs))
+        for renewal in plan.renewals:
+            renewal_history.setdefault(renewal.player_id, []).append(renewal.record(current))
         say(format_development(plan, clubs, current, start_year=year))
         say(format_foreign_offseason(plan, members, current, start_year=year))
         departures = plan_departures(clubs, year=current, world_seed=seed, start_year=year)
         say(format_foreign_needs(plan, departures.draft_teams))
-        say(format_offseason_caps(plan, clubs, departures, current))
+        say(format_offseason_caps(plan, clubs, departures, current, world_seed=seed))
         members = apply_plan(members, plan)
         serving = [
             StaffAssignment(member, StaffTenure(index, team_id, StaffRole.MANAGER, first_year=manager_since[team_id]))

@@ -49,6 +49,7 @@ from ..domain.repositories import (
 from ..domain.value_objects import ForeignPlayerRules, RosterLimits
 from .ids import saved_id
 from .league_view import LeagueViewService
+from .pennant_attachment import AttachmentReader, AttachmentSubject
 from .pennant_awards import derive_awards
 from .pennant_payroll_cap import PayrollCapReader
 from .pennant_postseason import PostseasonBracketReader
@@ -168,7 +169,7 @@ class OffseasonInputs:
 
     - `teams`: 世界の球団（在籍と通算成績つきの集約。締める処理はこれをメモリの上で書き換えて保存する）
     - `limits`: リーグごとの人数の上限
-    - `clubs`: domain の計算に渡す球団（現役の選手と、締める年の能力・出場・実績）
+    - `clubs`: domain の計算に渡す球団（現役の選手と、締める年の能力・出場・実績・年俸・愛着（#40 K1c））
     - `used_names`: 世界の全選手（引退した選手を含む）の名前
     - `manual_releases`: 受け持つ球団の、締める年の戦力外の手動の指名（自動なら空）
     - `manual_development`: 受け持つ球団の、締める年の育成の手動の指名（選手 id → 扱い。自動なら空。#170 P2）
@@ -211,6 +212,7 @@ class OffseasonInputsReader:
         finishes: LeagueFinishReader,
         salaries: SalaryContractReader,
         caps: PayrollCapReader,
+        attachments: AttachmentReader,
     ) -> None:
         self._teams = teams
         self._leagues = leagues
@@ -228,6 +230,8 @@ class OffseasonInputsReader:
         self._salaries = salaries
         # 翌年の年俸の上限（#40 K1b。締める年の収入から。締める年の人気の行の無い球団は締める処理と同じく補う）
         self._caps = caps
+        # 選手の愛着（#40 K1c。直近の更改と実績から。契約更改の希望額と人気の生え抜きのスター選手に効く）
+        self._attachments = attachments
 
     def read(self, world: World, year: int) -> OffseasonInputs:
         """締める年 `year` の入力を読む（8リーグで数秒。トランザクションの外で呼ぶ）。"""
@@ -259,6 +263,7 @@ class OffseasonInputsReader:
             for team in teams
         )
         clubs, unrecorded = self._with_salaries(clubs, year)
+        clubs = self._with_attachments(clubs, teams, world, year)
         return OffseasonInputs(
             teams=teams,
             limits=limits,
@@ -297,6 +302,22 @@ class OffseasonInputsReader:
                 for club in clubs
             ),
             unrecorded,
+        )
+
+    def _with_attachments(
+        self, clubs: tuple[OffseasonClub, ...], teams: Sequence[Team], world: World, year: int
+    ) -> tuple[OffseasonClub, ...]:
+        """選手に締める年の愛着を添える（#40 K1c。材料は `AttachmentReader` だけ）。"""
+        careers = {saved_id(player.id): tuple(player.career) for team in teams for player in team.active_players}
+        subjects = [
+            AttachmentSubject(player=player, team_id=club.team_id, career=careers[player.player_id])
+            for club in clubs
+            for player in club.players
+        ]
+        found = self._attachments.attachments(year, subjects, start_year=world.start_year)
+        return tuple(
+            replace(club, players=tuple(replace(p, attachment=found[p.player_id]) for p in club.players))
+            for club in clubs
         )
 
     def strategy(self, world: World, year: int) -> DraftOrderStrategy:

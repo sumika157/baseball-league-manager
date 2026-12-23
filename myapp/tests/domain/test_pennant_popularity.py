@@ -5,15 +5,18 @@
 - 翌年の人気は、平均への戻り・勝率・リーグ優勝・日本一・スター選手で動き、範囲に収まり、同じ世界・年・球団なら同じ値
 - 優勝・日本一・スターの加点は世界の平均を引いて足す（毎年どこかが優勝しても、世界全体の人気が上がり続けない）
 - 行の無い球団は初期値で補う（この機能より前の世界）
+- 生え抜きのスター選手の項は愛着で 0.5・1.0・1.25 倍（#40 K1c・#395 Q6）。普通なら愛着を入れる前と同じ値
 """
 
 from statistics import mean
 from unittest import TestCase
 
 from myapp.domain.exceptions import InvalidPopularity, InvalidSeason
+from myapp.domain.pennant.attachment import HIGH_FROM, LOW_BELOW, Attachment
 from myapp.domain.pennant.offseason_player import TrackRecord
 from myapp.domain.pennant.popularity import (
     STAR_CAP,
+    STAR_HOMEGROWN,
     ClubPopularity,
     Popularity,
     PopularityFactors,
@@ -33,6 +36,10 @@ def _next(current: dict[int, int], factors: dict[int, PopularityFactors], *, see
         {team_id: Popularity(value) for team_id, value in current.items()}, factors, world_seed=seed, year=YEAR
     )
     return {team_id: popularity.value for team_id, popularity in result.items()}
+
+
+def _stars(records: list[TrackRecord], attachment: Attachment = Attachment.NEUTRAL) -> float:
+    return star_power((record, attachment) for record in records)
 
 
 class PopularityValueTest(TestCase):
@@ -153,16 +160,28 @@ class StarPowerTest(TestCase):
     """スター選手（2026-10-12 ユーザー決定: 実績のあるベテラン・生え抜きのスター）。"""
 
     def test_no_titles_and_no_long_homegrown_tenure_is_zero(self):
-        self.assertEqual(star_power([TrackRecord(seasons=15), TrackRecord(homegrown=True, seasons=3)]), 0.0)
+        self.assertEqual(_stars([TrackRecord(seasons=15), TrackRecord(homegrown=True, seasons=3)]), 0.0)
 
     def test_titles_count_up_to_a_limit_per_player(self):
-        self.assertGreater(star_power([TrackRecord(titles=2)]), star_power([TrackRecord(titles=1)]))
-        self.assertEqual(star_power([TrackRecord(titles=3)]), star_power([TrackRecord(titles=9)]))
+        self.assertGreater(_stars([TrackRecord(titles=2)]), _stars([TrackRecord(titles=1)]))
+        self.assertEqual(_stars([TrackRecord(titles=3)]), _stars([TrackRecord(titles=9)]))
 
     def test_long_serving_homegrown_players_are_stars(self):
-        self.assertGreater(star_power([TrackRecord(homegrown=True, seasons=10)]), 0.0)
-        self.assertEqual(star_power([TrackRecord(homegrown=False, seasons=10)]), 0.0)
+        self.assertGreater(_stars([TrackRecord(homegrown=True, seasons=10)]), 0.0)
+        self.assertEqual(_stars([TrackRecord(homegrown=False, seasons=10)]), 0.0)
 
     def test_the_club_total_is_capped(self):
         many = [TrackRecord(homegrown=True, seasons=12, titles=3) for _ in range(20)]
-        self.assertEqual(star_power(many), STAR_CAP)
+        self.assertEqual(_stars(many), STAR_CAP)
+
+    def test_the_homegrown_term_follows_the_attachment(self):
+        """生え抜きの項に愛着の倍率（低い 0.5・普通 1.0・高い 1.25。#395 Q6）。普通なら愛着を入れる前と同じ値。"""
+        star = [TrackRecord(homegrown=True, seasons=10)]
+        normal = _stars(star)
+        self.assertEqual(normal, STAR_HOMEGROWN)
+        self.assertEqual(_stars(star, Attachment(LOW_BELOW - 0.01)), STAR_HOMEGROWN * 0.5)
+        self.assertEqual(_stars(star, Attachment(HIGH_FROM)), STAR_HOMEGROWN * 1.25)
+
+    def test_the_attachment_does_not_touch_the_titles(self):
+        titled = [TrackRecord(titles=2)]
+        self.assertEqual(_stars(titled, Attachment(LOW_BELOW - 0.01)), _stars(titled))

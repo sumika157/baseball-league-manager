@@ -706,6 +706,9 @@ def _season_playing_time_query(t: WorkspaceCase) -> None:
     query = DjangoSeasonPlayingTimeQuery(t.a)
     for year in (B_EARLY_YEAR, YEAR, B_YEAR):
         t.assertFalse(set(query.for_year(year)) & {*t.b_batters, t.b_pitcher}, f"{year}年の B の出場が読めた")
+    together = query.for_years([B_EARLY_YEAR, YEAR, B_YEAR])
+    for year, found in together.items():
+        t.assertFalse(set(found) & {*t.b_batters, t.b_pitcher}, f"{year}年の B の出場がまとめて読めた")
 
 
 def _offseason_query(t: WorkspaceCase) -> None:
@@ -903,6 +906,7 @@ def _award_repository(t: WorkspaceCase) -> None:
         repo = DjangoAwardRepository(scope)
         t.assertEqual(repo.recorded_years(), frozenset(), f"{scope} で B の世界の表彰の年が読めた")
         t.assertEqual(repo.count_by_player(), {}, f"{scope} で B の世界の表彰が数えられた")
+        t.assertEqual(repo.count_by_player_through(B_YEAR), {}, f"{scope} で B の世界の表彰が年まで数えられた")
     b_league = orm_models.League.objects.get(world_id=t.b_world_id)
     stray = Award(
         year=B_YEAR,

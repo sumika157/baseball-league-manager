@@ -6,8 +6,12 @@
   相場は保存しない
 - 減額の下限（`salary_floor`）: 野球協約 第92条の減額制限と最低年俸。**減額の下限の唯一の出典**
 - AI の更改（`ai_renewal_offer`）: 前の年俸から相場へ一定の割合だけ寄せ、減額の下限で切る。受け持つ球団もいまは
-  同じ規則（GM の提示は #40 K1c）。上げ幅は球団ごとの予算（翌年の年俸の上限 − 新人の取り置き。#40 K1b）に収まるよう
+  同じ規則（GM の提示は #40 K1c-2）。上げ幅は球団ごとの予算（翌年の年俸の上限 − 新人の取り置き。#40 K1b）に収まるよう
   `payroll_cap.room_factor` で0〜1倍に縮める（`decide_renewals`）
+- 保留（#40 K1c。`asking_salary` / `settle_holdout`）: 選手は満額の更改（`fair_renewal`）× 愛着の効き × 揺らぎ
+  の希望額を持ち、提示が希望に届かなければ保留して、提示と希望の中間で決着する（決着額は必ず提示より上）。
+  揺らぎは世界・年・選手で決まる（会議を始めたときと締めるときで同じ値）。育成選手は保留しない。
+  **保留の規則と数はここ1か所**（愛着の導き方は `attachment.py`）
 - 補い（`initial_salary`）: 契約の行の無い選手（世界の作成・この機能より前の世界）の年俸。出場の実績を使わず、能力から
   見込んだ出場で相場を作り、プロでの年数が浅いほど最低年俸に寄せる。**補いの唯一の出典**
 - 新人（`rookie_salary`）と獲得した外国人（`foreign_salary`）の年俸。新人の取り置き（`rookie_reserve`）
@@ -24,12 +28,15 @@ import math
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 
+from ..simulation.randomness import game_seed, make_random, normal
 from ..simulation.ratings import BatterRatings, PitcherRatings
 from ..value_objects import ContractStatus, DraftPick, Position
+from .attachment import Attachment, RenewalRecord
 from .contract import MAN, OKU, Salary
 from .draft import Draftee
 from .offseason_player import OffseasonPlayer, retirement_value
 from .payroll_cap import room_factor
+from .retirement import PlayingTime
 
 # --- 協約・規約の数（円） ---
 # 支配下の最低年俸 420万円（日本プロフェッショナル野球協約 2025 第89条。税別。
@@ -82,6 +89,12 @@ RAMP_SEASONS = 6
 RAISE_RATE = 0.5
 CUT_RATE = 0.5
 
+# --- 保留（#40 K1c。実測は Wiki「ペナントモードの仕組み」の「愛着と保留（K1c）」） ---
+# 希望額 ＝ 満額の更改 ×（1 − ASK_MARGIN）× 愛着の倍率 × exp(ASK_SD × 乱数)。満額どおりの提示なら、愛着が普通の選手は
+# 乱数が約 ASK_MARGIN / ASK_SD 標準偏差を超えたときだけ保留する
+ASK_MARGIN = 0.10
+ASK_SD = 0.04
+
 # --- 新人（ドラフトの巡ごと。二次資料の相場の目安。上限は `ROOKIE_SALARY_CAP`） ---
 ROOKIE_SALARIES: tuple[int, ...] = (1_600 * MAN, 1_300 * MAN, 1_100 * MAN, 900 * MAN, 800 * MAN)
 ROOKIE_LATER_SALARY = 700 * MAN
@@ -121,15 +134,31 @@ class MarketFacts:
 
 @dataclass(frozen=True)
 class Renewal:
-    """契約更改ひとつ（選手ひとり）。`previous` は締める年の年俸、`salary` は翌年の年俸。"""
+    """契約更改ひとつ（選手ひとり）。`previous` は締める年の年俸、`salary` は翌年の年俸（妥結した額）。
+
+    - `market`: 締める年の相場（`market_salary`）
+    - `fair`: 満額の更改（`fair_renewal`。希望額と愛着の基準）
+    - `offer`: 球団の提示額（AI の更改。上げ幅は予算で縮む）
+    - `holdout`: 保留した（提示が希望に届かず、`settle_holdout` の額で妥結した）。保留しなければ `salary` は `offer`
+
+    希望額は持たない（見せない。#395 Q3）。保存するのは `salary` と `holdout` だけ（契約）。
+    """
 
     player_id: int
     previous: Salary
     salary: Salary
+    market: Salary
+    fair: Salary
+    offer: Salary
+    holdout: bool = False
 
     @property
     def change(self) -> int:
         return self.salary.yen - self.previous.yen
+
+    def record(self, year: int) -> RenewalRecord:
+        """締めた年 `year` の更改としての記録（愛着の材料。`attachment.RenewalRecord`）。"""
+        return RenewalRecord(year=year, salary=self.salary, fair=self.fair, holdout=self.holdout)
 
 
 def minimum_salary(contract: ContractStatus) -> int:
@@ -179,11 +208,42 @@ def basis_of(player: OffseasonPlayer, year: int) -> SalaryBasis:
 
 def market_facts(player: OffseasonPlayer, year: int) -> MarketFacts:
     """締める年 `year` の選手の相場の材料（締めた後の区分。昇格した選手は支配下で渡ってくる）。"""
-    return MarketFacts(
-        basis=basis_of(player, year),
-        plate_appearances=player.playing_time.plate_appearances,
-        outs=player.playing_time.outs,
+    return market_facts_of(
+        player,
+        year=year,
+        ratings=None if player.ratings is None else player.ratings.ratings,
+        contract=player.contract,
+        playing=player.playing_time,
         titles=player.track_record.titles,
+    )
+
+
+def market_facts_of(
+    player: OffseasonPlayer,
+    *,
+    year: int,
+    ratings: BatterRatings | PitcherRatings | None,
+    contract: ContractStatus | None,
+    playing: PlayingTime,
+    titles: int,
+) -> MarketFacts:
+    """`year` 年を締めたときの選手の相場の材料。**材料の組み立ての唯一の出典**（#40 K1c）。
+
+    締める処理（`market_facts`。締める年の材料）と、愛着の読み口が過去の年の相場を導き直すとき（その年の能力・
+    出場・タイトルの数と、締めた後の区分）が同じ関数を通る（材料を足すときに片方だけ直して愛着が静かにずれない）。
+    """
+    return MarketFacts(
+        basis=salary_basis(
+            position=player.position,
+            ratings=ratings,
+            contract=contract,
+            is_foreign=player.profile.is_foreign_player,
+            entered_year=player.entered_year,
+            year=year,
+        ),
+        plate_appearances=playing.plate_appearances,
+        outs=playing.outs,
+        titles=titles,
     )
 
 
@@ -262,42 +322,115 @@ def ai_renewal_offer(
     return max(round_salary(target), salary_floor(previous, contract=contract))
 
 
-def decide_renewals(players: Sequence[OffseasonPlayer], *, year: int, budget: int | None) -> tuple[Renewal, ...]:
+def fair_renewal(previous: Salary, market: Salary, *, contract: ContractStatus) -> Salary:
+    """満額の更改（予算で上げ幅を縮めない AI の更改。`ai_renewal_offer(..., room_factor=1.0)`）。
+    **希望額と愛着の基準の唯一の出典**（#40 K1c。#395 Q1）。`contract` は翌年の区分。"""
+    return ai_renewal_offer(previous, market, contract=contract, room_factor=1.0)
+
+
+def holdout_noise(world_seed: int, year: int, player_id: int) -> float:
+    """締める年 `year` の選手の希望額の乱数（標準正規）。**希望額の乱数の唯一の出典**。
+
+    種は世界・年・選手（用途 `holdout-{選手}`）で、会議を始めるときと締めるときで同じ値になる（#395 の事実1）。
+    """
+    return normal(make_random(game_seed(world_seed, year, f"holdout-{player_id}")))
+
+
+def asking_salary(
+    previous: Salary, fair: Salary, *, contract: ContractStatus, attachment: Attachment, noise: float
+) -> Salary | None:
+    """選手の希望額。**希望額の唯一の出典**（#40 K1c）。育成（翌年の区分）は保留しないので None。
+
+    満額の更改 `fair` ×（1 − `ASK_MARGIN`）× 愛着の倍率 × exp(`ASK_SD` × `noise`) を丸め、減額の下限で切る。
+    画面には出さない（#395 Q3）。
+    """
+    if contract is ContractStatus.DEVELOPMENTAL:
+        return None
+    yen = fair.yen * (1.0 - ASK_MARGIN) * attachment.ask_factor * math.exp(ASK_SD * noise)
+    return max(round_salary(yen), salary_floor(previous, contract=contract))
+
+
+def settle_holdout(offer: Salary, ask: Salary) -> Salary:
+    """保留した選手との妥結額（提示と希望の中間）。**妥結額の唯一の出典**（#40 K1c。#395 Q3）。
+
+    希望が提示より多ければ、提示より多く希望以下（中間が丸めで提示に戻るほど差が小さければ希望の額）。
+    希望が提示以下なら提示（保留しない）。
+    """
+    if ask <= offer:
+        return offer
+    middle = round_salary((offer.yen + ask.yen) / 2)
+    return min(ask, middle) if middle > offer else ask
+
+
+def past_renewal(*, year: int, previous: Salary, salary: Salary, facts: MarketFacts, holdout: bool) -> RenewalRecord:
+    """締めた年 `year` の更改の記録（愛着の材料）。相場は締めたときと同じ材料（`facts`）から導き直し、満額の更改を
+    `fair_renewal` で作る（相場は保存しない。#395 Q2）。`salary` は妥結した翌年の年俸、`holdout` は契約の印。"""
+    fair = fair_renewal(previous, market_salary(facts), contract=facts.basis.contract)
+    return RenewalRecord(year=year, salary=salary, fair=fair, holdout=holdout)
+
+
+def decide_renewals(
+    players: Sequence[OffseasonPlayer], *, year: int, budget: int | None, world_seed: int
+) -> tuple[Renewal, ...]:
     """締める年 `year` に残る、ひとつの球団の選手の契約更改（翌年の年俸）。選手 id の順で、並びによらない。
 
     `players` は引退・戦力外・育成契約の満了の後に残る選手（昇格した選手は支配下で渡ってくる。`plan_departures` の
     `survivors`）。年俸（`OffseasonPlayer.salary`）の無い選手は更改しない（読み口が必ず補って渡す）。
 
-    `budget` は更改に使える額（翌年の年俸の上限 − 新人の取り置き。#40 K1b）。上げ幅を `payroll_cap.room_factor` で
-    縮め、合計がおおむね予算に収まるようにする（下げは減額制限のとおりで、予算を超えても更改は通す）。None は上限を
-    見ない（倍率1。K1a と同じ）。
+    `budget` は更改に使える額（翌年の年俸の上限 − 新人の取り置き。#40 K1b）。提示の上げ幅を `payroll_cap.room_factor`
+    で縮め、提示の合計がおおむね予算に収まるようにする（下げは減額制限のとおりで、予算を超えても更改は通す）。None は
+    上限を見ない（倍率1。K1a と同じ）。
+
+    全員に保留の判定をする（#40 K1c）: 提示が希望額（`asking_salary`。乱数は `holdout_noise`）に届かなければ
+    保留し、`settle_holdout` の額で妥結する（妥結で増えた分は予算を超えうる。超過は親会社の補填へ）。保留は締めるときに
+    1回だけで、再交渉はしない。受け持つ球団もいまは同じ規則（GM の提示は #40 K1c-2）。
     """
     paid = [player for player in sorted(players, key=lambda item: item.player_id) if player.salary is not None]
     facts = {player.player_id: market_facts(player, year) for player in paid}
     markets = {player_id: market_salary(item) for player_id, item in facts.items()}
 
-    def offers(factor: float) -> list[Renewal]:
-        result = []
+    def offers(factor: float) -> dict[int, Salary]:
+        result = {}
         for player in paid:
             assert player.salary is not None
-            offer = ai_renewal_offer(
+            result[player.player_id] = ai_renewal_offer(
                 player.salary,
                 markets[player.player_id],
                 contract=facts[player.player_id].basis.contract,
                 room_factor=factor,
             )
-            result.append(Renewal(player_id=player.player_id, previous=player.salary, salary=offer))
         return result
 
     full = offers(1.0)
-    if budget is None:
-        return tuple(full)
-    factor = room_factor(
-        budget=budget,
-        at_zero=payroll(renewal.salary for renewal in offers(0.0)),
-        at_full=payroll(renewal.salary for renewal in full),
-    )
-    return tuple(full if factor == 1.0 else offers(factor))
+    chosen = full
+    if budget is not None:
+        factor = room_factor(budget=budget, at_zero=payroll(offers(0.0).values()), at_full=payroll(full.values()))
+        chosen = full if factor == 1.0 else offers(factor)
+    result = []
+    for player in paid:
+        assert player.salary is not None
+        contract = facts[player.player_id].basis.contract
+        offer = chosen[player.player_id]
+        ask = asking_salary(
+            player.salary,
+            full[player.player_id],
+            contract=contract,
+            attachment=player.attachment,
+            noise=holdout_noise(world_seed, year, player.player_id),
+        )
+        holdout = ask is not None and offer < ask
+        result.append(
+            Renewal(
+                player_id=player.player_id,
+                previous=player.salary,
+                salary=settle_holdout(offer, ask) if ask is not None and holdout else offer,
+                market=markets[player.player_id],
+                fair=full[player.player_id],
+                offer=offer,
+                holdout=holdout,
+            )
+        )
+    return tuple(result)
 
 
 def rookie_reserve(slots: int) -> int:
