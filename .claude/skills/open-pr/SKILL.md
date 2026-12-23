@@ -18,7 +18,7 @@ $gh = "C:\Users\sumik\AppData\Local\Microsoft\WinGet\Packages\GitHub.cli_Microso
 - base を決める: 通常は `main`。epic のタスクなら `epic/<機能>`（間違えると前の段階の差分まで載った PR になる）。
 - 変更が1つの機能につき1コミットにまとまっている（`git log --oneline origin/<base>..HEAD`）。
 
-## 1. セルフレビュー（周数は `CLAUDE.md`「手順の重さは変更の大きさで変える」の表）
+## 1. セルフレビュー（周数の上限は `CLAUDE.md`「手順の重さは変更の大きさで変える」の表。重要な指摘の無い周が出たらそこで終える）
 
 1周 ＝ 差分の全体（`git diff origin/<base>...HEAD`）を **正しさ・規則・読み手の3観点すべて**で読み、見つけたものを直すところまで。
 
@@ -76,8 +76,7 @@ Closes #<Issue番号>          ← base が epic なら Refs #<段階の sub-iss
 ## セルフレビュー
 
 - 1周目: （直したこと。無ければ「指摘なし」）
-- 2周目: …
-- 3周目: …
+- 2周目: …（指摘の無い周で終えたら、その周までを書く）
 - 見送り: （直さずに残した軽微な指摘と理由。無ければ行ごと消す）
 
 🤖 Generated with [Claude Code](https://claude.com/claude-code)
