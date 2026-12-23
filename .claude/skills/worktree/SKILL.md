@@ -3,7 +3,7 @@ name: worktree
 description: 並行作業のために git worktree を作り、その中のコードを検査・テストし、終わったら片付ける。ブランチを切るときに他の worktree がある・ユーザーが並行作業だと言った・未コミットの無関係な変更があるとき、または「worktree で作業して」「worktree を消して」と頼まれたときに使う。
 ---
 
-worktree での作業手順。**worktree を使う条件は `CLAUDE.md`「並行作業は2本まで、分けるときは worktree」が出典**で、
+worktree での作業手順。**worktree を使う条件は `docs/rules/git-workflow.md`「並行作業は2本まで、分けるときは worktree」が出典**で、
 ここには Claude Code から実際に叩くコマンドと、この構成の罠とその理由を書く。以下、`<名前>` は `.claude/worktrees/` の下のディレクトリ名、
 `<ブランチ>` はブランチ名。
 

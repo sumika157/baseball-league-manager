@@ -3,13 +3,13 @@ name: issue-plan
 description: 実装に着手する前に、実装計画を GitHub Issue に書く。「〜を実装して」「〜を直して」と頼まれてブランチを切る前、または「計画を Issue にして」「Issue を立てて」と頼まれたときに使う。epic の親 Issue と段階ごとの sub-issue の作り方、Issue に紐づけたブランチの切り方（gh issue develop）、計画が変わったときの Issue の更新、PR と Issue のリンクとその確認も扱う。
 ---
 
-実装計画を GitHub Issue に残すワークフロー。規則の本体は `CLAUDE.md`「ブランチとコミット」。ここには進め方だけを書く。
+実装計画を GitHub Issue に残すワークフロー。規則の本体は `docs/rules/git-workflow.md`「ブランチとコミット」。ここには進め方だけを書く。
 
 ## 0. Issue にするか判断する
 
 - **コードを変えて PR を出す作業は、着手前に Issue を立てる。**
 - 省いてよいのは、1行で説明しきれる変更（誤字・文言修正・依存の更新など）と、ドキュメント・規則・設定だけの変更
-  （`CLAUDE.md`「手順の重さは変更の大きさで変える」の表）。迷ったら立てる。省いた PR は本文に「なぜ」を書く。
+  （`docs/rules/git-workflow.md`「手順の重さは変更の大きさで変える」の表）。迷ったら立てる。省いた PR は本文に「なぜ」を書く。
 - ユーザーが既存の Issue を指して頼んだ場合は新しく立てない。その Issue の計画を読み、足りなければ本文を補う（手順5）。
 
 ## 1. 重複を確かめる
@@ -19,7 +19,7 @@ $gh = "C:\Users\sumik\AppData\Local\Microsoft\WinGet\Packages\GitHub.cli_Microso
 & $gh issue list --state all --search "<キーワード>"
 ```
 
-`gh` は Windows 側にしか無い（`CLAUDE.md` 参照）。PowerShell ツールから叩く。PowerShell ツールは呼び出しごとに変数が消えるので、
+`gh` は Windows 側にしか無い（`docs/rules/git-workflow.md` 参照）。PowerShell ツールから叩く。PowerShell ツールは呼び出しごとに変数が消えるので、
 以下の `& $gh ...` も毎回1行目の `$gh = ...` と同じ呼び出しに入れる。同じ内容の Issue があればそれを使う。
 
 ## 2. 計画を書く
@@ -27,7 +27,7 @@ $gh = "C:\Users\sumik\AppData\Local\Microsoft\WinGet\Packages\GitHub.cli_Microso
 - 新機能・仕様変更で設計判断が要るものは、先に `feature-designer` エージェントで設計し、その結論を下の雛形に要約する。
   バグ修正・既存パターンの踏襲なら自分で書いてよい。
 - 本文は**スクラッチパッドにファイルで書く**（`--body-file` で渡す。引用符と改行で壊れない）。リポジトリ内に置かない。
-- epic（`CLAUDE.md`「段階単体では main に入れられない機能」）は**親 Issue ＋ 段階ごとの sub-issue** にする（前例: #26 と #50〜#54）。
+- epic（`docs/rules/git-workflow.md`「段階単体では main に入れられない機能」）は**親 Issue ＋ 段階ごとの sub-issue** にする（前例: #26 と #50〜#54）。
   - 親: 「なぜ・スコープ・段階の分け方」と、段階の一覧（各行に sub-issue の番号）。
   - 段階の sub-issue: その段階のなぜ・やること・完了条件。手順とテスト計画は着手時に書き足す。
   - 詳細設計と段階ごとの実測値は `docs/design/<機能>.md` に置き、Issue からはリンクする。**同じ内容を Issue と設計書の両方に書かない。**
@@ -192,7 +192,7 @@ id=$("$G" project item-add 2 --owner sumika157 --url https://github.com/sumika15
 
 ## 7. epic の運用
 
-使う条件は `CLAUDE.md`「段階単体では main に入れられない機能は `epic/` に積む」。ここには手順と罠を書く。
+使う条件は `docs/rules/git-workflow.md`「段階単体では main に入れられない機能は `epic/` に積む」。ここには手順と罠を書く。
 
 - **命名**: 統合は `epic/` ＋ 英語の kebab-case、タスクは従来どおり `feature/` `fix/` `refactor/` `docs/`。
   **`epic/x` の下に `epic/x/task` は作れない**（git は ref を入れ子にできず
